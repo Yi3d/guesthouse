@@ -2,7 +2,7 @@
 
 This document lists GPU support requirement for the host system, which is system guesthouse runs on. This also includes additional information such as environment variables and nitpicks with certain cards.
 
-Windows hosts will use GPU-PV for sharing the GPU, while linux hosts replicate GPU-PV to work for windows guests. Linux hosts require `/dev/udmabuf` to be accessible, which usually requires the `kvm` group to be assigned to the user. Guesthouse will inform you if it cannot be opened.
+Windows hosts will use GPU-PV for sharing the GPU. Linux hosts replicate GPU-PV for windows guests, and use kernel drivers for linux guests. Linux hosts require `/dev/udmabuf` to be accessible, which usually requires the `kvm` group to be assigned to the user. Guesthouse will inform you if it cannot be opened.
 
 Keep in mind guests created on one GPU cannot be swapped to other brand, e.g. you cannot switch a guest from a NVIDIA GPU to an AMD GPU.
 
@@ -17,7 +17,7 @@ Keep in mind guests created on one GPU cannot be swapped to other brand, e.g. yo
 
 ## Nvidia
 
-The most stable at the current moment. The target driver version for a windows guest is 617.42. Target driver for linux guests is `nvfwd`.
+The most stable at the current moment. The target driver version for a windows guest is 617.42. Target driver for linux guests is `nvfwd`, which is a guesthouse kernel driver called "NVIDIA Forward", which fowards calls to the host driver `nvidia-open`. More information about this driver can be found in the linux [README.md](../guest/linux/README.md)
 
 All cards starting from the GTX 1650 (`turing`) work without issue, including all 2000, 3000, 4000, and 5000 series cards, along side workstation cards like the RTX A1000 and A5500. Mobile chips (laptops) within this range should also work. Older cards are unlikely to work as they are discontinued by NVIDIA (except security updates) and not supported by `nvidia-open`.
 
