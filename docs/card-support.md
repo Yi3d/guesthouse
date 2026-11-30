@@ -1,15 +1,25 @@
 # Card Support
 
-This document lists GPU support requirement for the host system, which is system guesthouse runs on. This applies to both Windows hosts and Linux hosts unless stated otherwise.
+This document lists GPU support requirement for the host system, which is system guesthouse runs on. This also includes additional information such as environment variables and nitpicks with certain cards.
 
 > [!NOTE]
 > If your within this supported range of cards but guesthouse fails, please open a [bug report](https://github.com/ruxnlabs/guesthouse/issues/new/choose).
 
+#### Global environment variables
+
+| Variable | Action |
+|---|---|
+| `GUESTHOUSE_UNMAP_AT_UNLOCK=1` | Restores old behavior that causes buffers on the CPU view to not be locked, which will cause crashes with H.264 on AMD. |
+
 ## Nvidia
 
-The most stable at the current moment. The target driver version for a windows guest is 617.42. Target driver for linux guests is `nvidia-open`.
+The most stable at the current moment. The target driver version for a windows guest is 617.42. Target driver for linux guests is `nvfwd`.
 
-All cards and iGPUs starting from the GTX 1650 (`turing`) should work without issue, obviously including all 2000, 3000, 4000, and 5000 series cards, along side workstation cards like the RTX A1000 and A5500. Older cards are unlikely to work as they are discontinued by NVIDIA (except security updates) and not supported by `nvidia-open`.
+All cards starting from the GTX 1650 (`turing`) work without issue, including all 2000, 3000, 4000, and 5000 series cards, along side workstation cards like the RTX A1000 and A5500. Mobile chips (laptops) within this range should also work. Older cards are unlikely to work as they are discontinued by NVIDIA (except security updates) and not supported by `nvidia-open`.
+
+#### Cavets
+
+meow
 
 | API/Feature | Results |
 |---|---|
@@ -19,7 +29,8 @@ All cards and iGPUs starting from the GTX 1650 (`turing`) should work without is
 | Direct3D 12 | Works |
 | Vulkan | Works |
 | OpenGL | Works |
-| Hardware Video Decoding | Unknown |
+| OpenCL | Unknown |
+| Video Decoding/Encoding | Works |
 
 | Testing Card | Results |
 |---|---|
@@ -35,9 +46,15 @@ All cards and iGPUs starting from the GTX 1650 (`turing`) should work without is
 | RTX A1000 | Works |
 | RTX A5500 | Works |
 
+#### Additional environment variables
+
+| Variable | Action |
+|---|---|
+| `GUESTHOUSE_NVIDIA_CARD=x` | Set what graphics card by PCI address that guesthouse will try to use. | 
+
 ## AMD
 
-AMD is generally functional, though still expermental. The target driver version for a windows guest is 26.10.2 (32.0.21045.20006). Target driver for linux guests is `amdgpu`.
+AMD is generally functional, though still expermental. The target driver version for a windows guest is 26.10.2 (32.0.21045.20006). Target driver for linux guests is `virtio-gpu`.
 
 All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5000-9000 series and integrated graphics (Phoenix, Strix, etc). Earlier cards and iGPUs starting from Polaris are not currently supported or handled by guesthouse.
 
@@ -49,7 +66,8 @@ All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5
 | Direct3D 12 | Works |
 | Vulkan | Works |
 | OpenGL | Works |
-| Hardware Video Decoding | Fails, CPU fallback. See [Hardware Decoding AMD](#hardware-decoding-amd) |
+| OpenCL | Unknown |
+| Video Decoding/Encoding | Fails, CPU fallback. See [Hardware Decoding/Encoding AMD](#hardware-decoding/encoding-amd) |
 
 | Testing Card | Results |
 |---|---|
@@ -63,34 +81,33 @@ All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5
 | Radeon Graphics (Ryzen 9 9950X3D), RDNA2 | Works |
 | RX 5700 XT, RDNA1 | Works |
 
-### Hardware Decoding AMD
+### Hardware Decoding/Encoding AMD
 
 Experimental, it can be enabled by passing `GUESTHOUSE_AMD_VIDEO=1` in the environment. This is for Phoenix and Strix iGPUs **only** right now.
 
-When enabled, the AMD driver will list hardware decoders (`hevc_amf`, `h264_amf`, and `av1_amf`). Please keep in mind that that video encoding might cause the video ring to reset on `amdgpu`, taking down everything on the ring. Current builds are more stable, but please keep this in mind.
+When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via Direct3D 11) and encoders (`hevc_amf`, `h264_amf`, and `av1_amf`). Please keep in mind that that video encoding might cause the video ring to reset on `amdgpu`, taking down everything on the ring. Current builds are more stable, but please keep this in mind.
 
 | Testing Card | Results | Driver |
 |---|---|---|
-| Radeon 780M, RDNA4 | Works, 1080p 2ms | 32.0.32015.12012 |
+| Radeon 780M, RDNA3 | Works, 1080p 2ms | 32.0.32015.12012 |
 
 #### Additional environment variables
 
-`GUESTHOUSE_AMD_VIDEO_CLOSE=1` | Causes the daemon to close a encode session when the guest driver says it's finished. Recommended with `GUESTHOUSE_AMD_VIDEO=1`
-
-`GUESTHOUSE_AMD_VIDEO_REST=1500` | Holds a encode session first call until the video engine has been idle x milliseconds. This makes RustDesk's codec probe run out of time and misses encoders.
-
-`GUESTHOUSE_UNMAP_AT_UNLOCK=1` | Restores old behavior that causes buffers on the CPU view to not be locked, which will cause crashes with H.264.
-
-`GUESTHOUSE_AMD_GL_COPY=1` | Makes copying OpenGL frames by not calling DXGI via the AMD driver, can fix broken applications.
+| Variable | Action |
+|---|---|
+| `GUESTHOUSE_AMD_CARD=x` | Set what graphics card by PCI address that guesthouse will try to use. | 
+| `GUESTHOUSE_AMD_VIDEO_CLOSE=1` | Causes the daemon to close a encode session when the guest driver says it's finished. |
+| `GUESTHOUSE_AMD_VIDEO_REST=x` | Holds a encode session first call until the video engine has been idle x milliseconds. This makes RustDesk's codec probe run out of time and misses encoders. |
+| `GUESTHOUSE_AMD_GL_COPY=1` | Makes copying OpenGL frames slower by not calling DXGI via the AMD driver, can fix broken applications. This only applies to windows guests. |
 
 ## Intel
 
 > [!CAUTION]
-> Very experimental, prone to causing hangs and GPU driver resets. Testers are needed
+> Very experimental, prone to causing hangs and GPU driver resets. Many things remain untested.
 
-As mentioned, unfinished and experimental, and has only has run on one card at the moment. The target driver version for a windows guest is 32.0.101.9175. Linux guests have not been setup yet.
+Highly unfinished and unstable, and has only has run on a singular card at the moment. The target driver version for a windows guest is 32.0.101.9175.
 
-All cards and iGPUs starting from Lunar Lake fall into the supported range, Windows host is not supported at the moment.
+All cards and iGPUs starting from Lunar Lake fall into the supported range. On linux hosts, Alchemist, Meteor Lake and Arrow Lake are possible but require kernel parameters to change from the `i915` driver to the `xe` driver, which guesthouse will offer.
 
 | API/Feature | Results |
 |---|---|
@@ -99,9 +116,16 @@ All cards and iGPUs starting from Lunar Lake fall into the supported range, Wind
 | Direct3D 11 | Works |
 | Direct3D 12 | Works |
 | Vulkan | Works |
-| OpenGL | Works |
+| OpenGL | Unknown |
+| OpenCL | Works |
 | Hardware Video Decoding | Unknown |
 
 | Testing Card | Results |
 |---|---|
-| Arc B580 | Buggy, random host freezing |
+| Arc B580 | Unstable, random host freezing. |
+
+#### Additional environment variables
+
+| Variable | Action |
+|---|---|
+| `GUESTHOUSE_INTEL_CARD=x` | Set what graphics card by PCI address that guesthouse will try to use. | 
