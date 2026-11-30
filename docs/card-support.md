@@ -2,6 +2,10 @@
 
 This document lists GPU support requirement for the host system, which is system guesthouse runs on. This also includes additional information such as environment variables and nitpicks with certain cards.
 
+Windows hosts will use GPU-PV for sharing the GPU, while linux hosts replicate GPU-PV to work for windows guests. Linux hosts require `/dev/udmabuf` to be accessible, which usually requires the `kvm` group to be assigned to the user. Guesthouse will inform you if it cannot be opened.
+
+Keep in mind guests created on one GPU cannot be swapped to other brand, e.g. you cannot switch a guest from a NVIDIA GPU to an AMD GPU.
+
 > [!NOTE]
 > If your within this supported range of cards but guesthouse fails, please open a [bug report](https://github.com/ruxnlabs/guesthouse/issues/new/choose).
 
@@ -19,7 +23,7 @@ All cards starting from the GTX 1650 (`turing`) work without issue, including al
 
 #### Cavets
 
-If the guest is being streamed via [remote view](remote-view.md), guesthouse will ramp memory clock speeds to the supported maximum to decrease encoding times, which isn't done by default and causes 20-40ms delays if disabled. This should be disabled if you manage the clock speeds yourself. This behaviour can be disabled in the advanced settings of a guest, labled `Full Memory Clock While Viewed` or via cli `guesthouse-vm set NAME stream-clocks off`.
+On linux hosts, iff the guest is being streamed via [remote view](remote-view.md), guesthouse will ramp memory clock speeds to the supported maximum to decrease encoding times, which isn't done by default and causes 20-40ms delays if disabled. This should be disabled if you manage the clock speeds yourself. This behaviour can be disabled in the advanced settings of a guest, labled `Full Memory Clock While Viewed` or via cli `guesthouse-vm set NAME stream-clocks off`.
 
 Locking the clock requires root, so a helper is created in `/usr/local/libexec/guesthouse/guesthouse-clock-helper` or `/run/wrappers/bin` on NixOS.
 
@@ -111,6 +115,7 @@ When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via 
 | `GUESTHOUSE_AMD_VIDEO_CLOSE=1` | Causes the daemon to close a encode session when the guest driver says it's finished. |
 | `GUESTHOUSE_AMD_VIDEO_REST=x` | Holds a encode session first call until the video engine has been idle x milliseconds. This makes RustDesk's codec probe run out of time and misses encoders. |
 | `GUESTHOUSE_AMD_GL_COPY=1` | Makes copying OpenGL frames slower by not calling DXGI via the AMD driver, can fix broken applications. This only applies to windows guests. |
+| `GUESTHOUSE_AMD_GIVE_WAY=1` | Gives away the card when other applications or virtual machines on the host request it, can prevent waiting if a lot of work is being requested. |
 
 ## Intel
 
@@ -120,6 +125,27 @@ When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via 
 Highly unfinished and unstable, and has only has run on a singular card at the moment. The target driver version for a windows guest is 32.0.101.9175.
 
 All cards and iGPUs starting from Lunar Lake fall into the supported range. On linux hosts, Alchemist, Meteor Lake and Arrow Lake are possible but require kernel parameters to change from the `i915` driver to the `xe` driver, which guesthouse will offer.
+
+#### Debugging
+
+To test and report guesthouse on a Intel card, you can do the following:
+
+1. Download Intel's graphics driver 32.0.101.9175 for Arc from Intel's site, specifcally `gfx_win_101.9175.exe`
+2. Make sure the `7z` command exists by having the 7-Zip package installed for your distribution
+3. Create a new windows guest in guesthouse and select the downloaded driver, let it install and attempt to install the graphics drivers
+4. After it's done, restart the machine and let it sit for 1-2 minutes. If the GPU fails then the guest will fallback to software rendering
+5. Open a terminal and run the following (where `MACHINE` is the name of the guest folder in `~/.local/share/guesthouse/machines` or your chosen folder):
+
+```
+~/.local/lib/guesthouse/current/guesthouse-task dxdiag MACHINE
+```
+This will make the guest run a series of tests, attempting to use all APIs (OpenGL, OpenCL, Vulkan, Direct3D) and run Dxdiag. It can take up to 15 minutes to finish.
+
+Once done, logs are written to four files in `test-report` in the machine's folder, `api-check.txt`, `dxdiag.txt`, `daemon.out`, and `intel-probe.txt`.
+
+If the terminal reports that the agent failed, the guest has likely shut down, find the file `daemon.out` in `$XDG_RUNTIME_DIR/guesthouse/run` (usually `/run/user/1000/guesthouse/run`).
+
+Finally, open a [report](https://github.com/ruxnlabs/guesthouse/issues/new/choose) with all logs files. If the agent failed, attach `daemon.out` and `api-check.txt` instead.
 
 ---
 
