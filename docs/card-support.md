@@ -23,7 +23,7 @@ All cards starting from the GTX 1650 (`turing`) work without issue, including al
 
 #### Cavets
 
-On linux hosts, iff the guest is being streamed via [remote view](remote-view.md), guesthouse will ramp memory clock speeds to the supported maximum to decrease encoding times, which isn't done by default and causes 20-40ms delays if disabled. This should be disabled if you manage the clock speeds yourself. This behaviour can be disabled in the advanced settings of a guest, labled `Full Memory Clock While Viewed` or via cli `guesthouse-vm set NAME stream-clocks off`.
+On linux hosts, if the guest is being streamed via [remote view](remote-view.md), guesthouse will ramp memory clock speeds to the supported maximum to decrease encoding times, which isn't done by default and causes 20-40ms delays if disabled. This should be disabled if you manage the clock speeds yourself. This behaviour can be disabled in the advanced settings of a guest, labled `Full Memory Clock While Viewed` or via cli `guesthouse-vm set NAME stream-clocks off`.
 
 Locking the clock requires root, so a helper is created in `/usr/local/libexec/guesthouse/guesthouse-clock-helper` or `/run/wrappers/bin` on NixOS.
 
