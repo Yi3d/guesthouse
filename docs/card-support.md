@@ -19,7 +19,17 @@ All cards starting from the GTX 1650 (`turing`) work without issue, including al
 
 #### Cavets
 
-meow
+If the guest is being streamed via [remote view](remote-view.md), guesthouse will ramp memory clock speeds to the supported maximum to decrease encoding times, which isn't done by default and causes 20-40ms delays if disabled. This should be disabled if you manage the clock speeds yourself. This behaviour can be disabled in the advanced settings of a guest, labled `Full Memory Clock While Viewed` or via cli `guesthouse-vm set NAME stream-clocks off`.
+
+Locking the clock requires root, so a helper is created in `/usr/local/libexec/guesthouse/guesthouse-clock-helper` or `/run/wrappers/bin` on NixOS.
+
+The drawback to having this enabled is power cost.
+
+| Card | Enabled | Disabled |
+|---|---|---|
+| RTX 3080 TI | 100W | 17W |
+
+---
 
 | API/Feature | Results |
 |---|---|
@@ -57,6 +67,8 @@ meow
 AMD is generally functional, though still expermental. The target driver version for a windows guest is 26.10.2 (32.0.21045.20006). Target driver for linux guests is `virtio-gpu`.
 
 All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5000-9000 series and integrated graphics (Phoenix, Strix, etc). Earlier cards and iGPUs starting from Polaris are not currently supported or handled by guesthouse.
+
+---
 
 | API/Feature | Results |
 |---|---|
@@ -108,6 +120,8 @@ When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via 
 Highly unfinished and unstable, and has only has run on a singular card at the moment. The target driver version for a windows guest is 32.0.101.9175.
 
 All cards and iGPUs starting from Lunar Lake fall into the supported range. On linux hosts, Alchemist, Meteor Lake and Arrow Lake are possible but require kernel parameters to change from the `i915` driver to the `xe` driver, which guesthouse will offer.
+
+---
 
 | API/Feature | Results |
 |---|---|
