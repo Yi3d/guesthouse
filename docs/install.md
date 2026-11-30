@@ -1,6 +1,6 @@
 # Installer
 
-## Requirement
+## Requirements
 
 ### Host
 
