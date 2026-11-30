@@ -7,7 +7,7 @@ Windows hosts will use GPU-PV for sharing the GPU, while linux hosts replicate G
 Keep in mind guests created on one GPU cannot be swapped to other brand, e.g. you cannot switch a guest from a NVIDIA GPU to an AMD GPU.
 
 > [!NOTE]
-> If your within this supported range of cards but guesthouse fails, please open a [bug report](https://github.com/ruxnlabs/guesthouse/issues/new/choose).
+> If you're within this supported range of cards but guesthouse fails, please open a [bug report](https://github.com/ruxnlabs/guesthouse/issues/new/choose).
 
 #### Global environment variables
 
@@ -68,7 +68,7 @@ The drawback to having this enabled is power cost.
 
 ## AMD
 
-AMD is generally functional, though still expermental. The target driver version for a windows guest is 26.10.2 (32.0.21045.20006). Target driver for linux guests is `virtio-gpu`.
+AMD is generally functional, though still experimental. The target driver version for a windows guest is 26.10.2 (32.0.21045.20006). Target driver for linux guests is `virtio-gpu`.
 
 All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5000-9000 series and integrated graphics (Phoenix, Strix, etc). Earlier cards and iGPUs starting from Polaris are not currently supported or handled by guesthouse.
 
@@ -101,7 +101,7 @@ All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5
 
 Experimental, it can be enabled by passing `GUESTHOUSE_AMD_VIDEO=1` in the environment. This is for Phoenix and Strix iGPUs **only** right now.
 
-When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via Direct3D 11) and encoders (`hevc_amf`, `h264_amf`, and `av1_amf`). Please keep in mind that that video encoding might cause the video ring to reset on `amdgpu`, taking down everything on the ring. Current builds are more stable, but please keep this in mind.
+When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via Direct3D 11) and encoders (`hevc_amf`, `h264_amf`, and `av1_amf`). Please keep in mind that video encoding might cause the video ring to reset on `amdgpu`, taking down everything on the ring. Current builds are more stable, but please keep this in mind.
 
 | Testing Card | Results | Driver |
 |---|---|---|
@@ -122,7 +122,7 @@ When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via 
 > [!CAUTION]
 > Very experimental, prone to causing hangs and GPU driver resets. Many things remain untested.
 
-Highly unfinished and unstable, and has only has run on a singular card at the moment. The target driver version for a windows guest is 32.0.101.9175.
+Highly unfinished and unstable, and has only run on a singular card at the moment. The target driver version for a windows guest is 32.0.101.9175.
 
 All cards and iGPUs starting from Lunar Lake fall into the supported range. On linux hosts, Alchemist, Meteor Lake and Arrow Lake are possible but require kernel parameters to change from the `i915` driver to the `xe` driver, which guesthouse will offer.
 
