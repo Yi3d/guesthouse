@@ -23,6 +23,8 @@ All cards starting from the GTX 1650 (`turing`) work without issue, including al
 
 #### Cavets
 
+##### Memory Clock Speeds
+
 On linux hosts, if the guest is being streamed via [remote view](remote-view.md), guesthouse will ramp memory clock speeds to the supported maximum to decrease encoding times, which isn't done by default and causes 20-40ms delays if disabled. This should be disabled if you manage the clock speeds yourself. This behaviour can be disabled in the advanced settings of a guest, labled `Full Memory Clock While Viewed` or via cli `guesthouse-vm set NAME stream-clocks off`.
 
 Locking the clock requires root, so a helper is created in `/usr/local/libexec/guesthouse/guesthouse-clock-helper` or `/run/wrappers/bin` on NixOS.
@@ -72,6 +74,18 @@ AMD is generally functional, though still experimental. The target driver versio
 
 All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5000-9000 series and integrated graphics (Phoenix, Strix, etc). Earlier cards and iGPUs starting from Polaris are not currently supported or handled by guesthouse.
 
+#### Cavets
+
+##### Hardware Decoding/Encoding AMD
+
+Experimental, it can be enabled by passing `GUESTHOUSE_AMD_VIDEO=1` in the environment. This is for Phoenix and Strix iGPUs **only** right now.
+
+When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via Direct3D 11) and encoders (`hevc_amf`, `h264_amf`, and `av1_amf`). Please keep in mind that video encoding might cause the video ring to reset on `amdgpu`, taking down everything on the ring. Current builds are more stable, but please keep this in mind.
+
+| Testing Card | Results | Driver |
+|---|---|---|
+| Radeon 780M, RDNA3 | Works, 1080p 2ms | 32.0.32015.12012 |
+
 ---
 
 | API/Feature | Results |
@@ -83,7 +97,7 @@ All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5
 | Vulkan | Works |
 | OpenGL | Works |
 | OpenCL | Unknown |
-| Video Decoding/Encoding | Fails, CPU fallback. See [Hardware Decoding/Encoding AMD](#hardware-decoding/encoding-amd) |
+| Video Decoding/Encoding | Fails, CPU fallback. See [Hardware Decoding/Encoding AMD](#hardware-decodingencoding-amd) |
 
 | Testing Card | Results |
 |---|---|
@@ -96,16 +110,6 @@ All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5
 | RX 6600 XT, RDNA2 | Works |
 | Radeon Graphics (Ryzen 9 9950X3D), RDNA2 | Works |
 | RX 5700 XT, RDNA1 | Works |
-
-### Hardware Decoding/Encoding AMD
-
-Experimental, it can be enabled by passing `GUESTHOUSE_AMD_VIDEO=1` in the environment. This is for Phoenix and Strix iGPUs **only** right now.
-
-When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via Direct3D 11) and encoders (`hevc_amf`, `h264_amf`, and `av1_amf`). Please keep in mind that video encoding might cause the video ring to reset on `amdgpu`, taking down everything on the ring. Current builds are more stable, but please keep this in mind.
-
-| Testing Card | Results | Driver |
-|---|---|---|
-| Radeon 780M, RDNA3 | Works, 1080p 2ms | 32.0.32015.12012 |
 
 #### Additional environment variables
 
