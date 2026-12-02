@@ -2,9 +2,7 @@
 
 This document lists GPU support requirement for the host system, which is system guesthouse runs on. This also includes additional information such as environment variables and nitpicks with certain cards.
 
-Windows hosts will use GPU-PV for sharing the GPU. Linux hosts replicate GPU-PV for windows guests, and use kernel drivers for linux guests. Linux hosts require `/dev/udmabuf` to be accessible, which usually requires the `kvm` group to be assigned to the user. Guesthouse will inform you if it cannot be opened.
-
-Keep in mind guests created on one GPU cannot be swapped to other brand, e.g. you cannot switch a guest from a NVIDIA GPU to an AMD GPU.
+Windows hosts will use GPU-PV for sharing the GPU. Linux hosts replicate GPU-PV for windows guests, and use kernel drivers for linux guests. Keep in mind guests created on one GPU cannot be swapped to other brand, e.g. you cannot switch a guest from a NVIDIA GPU to an AMD GPU.
 
 > [!NOTE]
 > If you're within this supported range of cards but guesthouse fails, please open a [bug report](https://github.com/ruxnlabs/guesthouse/issues/new/choose).
@@ -17,11 +15,13 @@ Keep in mind guests created on one GPU cannot be swapped to other brand, e.g. yo
 
 ## Nvidia
 
-The most stable at the current moment. The target driver version for a windows guest is 617.42. Target driver for linux guests is `nvfwd`, which is a guesthouse kernel driver called "NVIDIA Forward", which fowards calls to the host driver `nvidia-open`. More information about this driver can be found in the linux [README.md](../guest/linux/README.md)
+The most stable at the current moment. The target driver version for a windows guest is 617.42. Target driver for linux guests uses the host driver via the `nvfwd` device, which is a guesthouse device called "NVIDIA Forward". More information about this kernel module can be found in the linux [README.md](../guest/linux/README.md)
+
+Linux hosts require the kernel module `/dev/nvidiactl` to be running and the `nvidia-smi` command available on PATH to function.
 
 All cards starting from the GTX 1650 (`turing`) work without issue, including all 2000, 3000, 4000, and 5000 series cards, along side workstation cards like the RTX A1000 and A5500. Mobile chips (laptops) within this range should also work. Older cards are unlikely to work as they are discontinued by NVIDIA (except security updates) and not supported by `nvidia-open`.
 
-#### Cavets
+#### NVIDIA Cavets
 
 ##### Memory Clock Speeds
 
@@ -45,7 +45,7 @@ The drawback to having this enabled is power cost.
 | Direct3D 12 | Works |
 | Vulkan | Works |
 | OpenGL | Works |
-| OpenCL | Unknown |
+| OpenCL | Works |
 | Video Decoding/Encoding | Works |
 
 | Testing Card | Results |
@@ -62,7 +62,7 @@ The drawback to having this enabled is power cost.
 | RTX A1000 | Works |
 | RTX A5500 | Works |
 
-#### Additional environment variables
+#### NVIDIA Additional environment variables
 
 | Variable | Action |
 |---|---|
@@ -70,11 +70,11 @@ The drawback to having this enabled is power cost.
 
 ## AMD
 
-AMD is generally functional, though still experimental. The target driver version for a windows guest is 26.10.2 (32.0.21045.20006). Target driver for linux guests is `virtio-gpu`.
+AMD is generally functional, though still experimental. The target driver version for a windows guest is 26.10.2 (32.0.21045.20006). Target driver for linux guests is `virtio-gpu`. Linux hosts require `/dev/udmabuf` to be accessible for maximum performance, which usually requires the `kvm` group to be assigned to the user. Guesthouse will inform you if it cannot be opened.
 
 All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5000-9000 series and integrated graphics (Phoenix, Strix, etc). Earlier cards and iGPUs starting from Polaris are not currently supported or handled by guesthouse.
 
-#### Cavets
+#### AMD Cavets
 
 ##### Hardware Decoding/Encoding AMD
 
@@ -111,7 +111,7 @@ When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via 
 | Radeon Graphics (Ryzen 9 9950X3D), RDNA2 | Works |
 | RX 5700 XT, RDNA1 | Works |
 
-#### Additional environment variables
+#### AMD Additional environment variables
 
 | Variable | Action |
 |---|---|
@@ -130,26 +130,28 @@ Highly unfinished and unstable, and has only run on a singular card at the momen
 
 All cards and iGPUs starting from Lunar Lake fall into the supported range. On linux hosts, Alchemist, Meteor Lake and Arrow Lake are possible but require kernel parameters to change from the `i915` driver to the `xe` driver, which guesthouse will offer.
 
-#### Debugging
+#### Intel Debugging
 
 To test and report guesthouse on a Intel card, you can do the following:
 
 1. Download Intel's graphics driver 32.0.101.9175 for Arc from Intel's site, specifcally `gfx_win_101.9175.exe`
-2. Make sure the `7z` command exists by having the 7-Zip package installed for your distribution
-3. Create a new windows guest in guesthouse and select the downloaded driver, let it install and attempt to install the graphics drivers
-4. After it's done, restart the machine and let it sit for 1-2 minutes. If the GPU fails then the guest will fallback to software rendering
-5. Open a terminal and run the following (where `MACHINE` is the name of the guest folder in `~/.local/share/guesthouse/machines` or your chosen folder):
+2. Create a new windows guest in guesthouse and select the downloaded driver for the GPU, let it install and attempt to install the graphics drivers
+3. After it's done, start the virtual machine and let it sit for 1-2 minutes. If the GPU fails then the guest will fallback to software rendering
+4. Open a terminal and run the following (where `MACHINE` is the name of the guest folder in `~/.local/share/guesthouse/machines` or your chosen folder):
 
 ```
+# This will make the guest run a series of tests, attempting to use all APIs (OpenGL, OpenCL, Vulkan, Direct3D) and run Dxdiag
+# It can take up to 15 minutes to complete
 ~/.local/lib/guesthouse/current/guesthouse-task dxdiag MACHINE
 ```
-This will make the guest run a series of tests, attempting to use all APIs (OpenGL, OpenCL, Vulkan, Direct3D) and run Dxdiag. It can take up to 15 minutes to finish.
 
-Once done, logs are written to four files in `test-report` in the machine's folder, `api-check.txt`, `dxdiag.txt`, `daemon.out`, and `intel-probe.txt`.
+5. Once done, logs are written to four files in `test-report` in the machine's folder, `api-check.txt`, `dxdiag.txt`, `daemon.out`, and `intel-probe.txt`.
 
-If the terminal reports that the agent failed, the guest has likely shut down, find the file `daemon.out` in `$XDG_RUNTIME_DIR/guesthouse/run` (usually `/run/user/1000/guesthouse/run`).
+If the terminal reports that the agent failed, the guest has likely frozen or stopped responding. In this case, find the file `daemon.out` in `$XDG_RUNTIME_DIR/guesthouse/run` (usually `/run/user/1000/guesthouse/run`).
 
 Finally, open a [report](https://github.com/ruxnlabs/guesthouse/issues/new/choose) with all logs files. If the agent failed, attach `daemon.out` and `api-check.txt` instead.
+
+For extended debugging information, see [Extended Intel Debugging](intel-debugging.md)
 
 ---
 
@@ -172,4 +174,6 @@ Finally, open a [report](https://github.com/ruxnlabs/guesthouse/issues/new/choos
 
 | Variable | Action |
 |---|---|
-| `GUESTHOUSE_INTEL_CARD=x` | Set what graphics card by PCI address that guesthouse will try to use. | 
+| `GUESTHOUSE_INTEL_CARD=x` | Set what graphics card by PCI address that guesthouse will try to use. |
+| `GUESTHOUSE_INTEL_RUN_ON_CARD=x` | `0` does not run anything on the card, `compute` runs only OpenCL applications on the card. |
+| `GUESTHOUSE_INTEL_SOFTWARE_DESKTOP=1` | If enabled, runs the desktop via software (CPU), otherwise runs it on the GPU. | 
