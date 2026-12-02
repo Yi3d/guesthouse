@@ -132,7 +132,7 @@ All cards and iGPUs starting from Lunar Lake fall into the supported range. On l
 
 #### Intel Debugging
 
-For a very short way to test and report guesthouse on a Intel card, you can do the following:
+For a very summary on testing and reporting guesthouse on a Intel card, you can do the following:
 
 1. Download Intel's graphics driver 32.0.101.9175 for Arc from Intel's site, specifcally `gfx_win_101.9175.exe`
 2. Create a new windows guest in guesthouse and select the downloaded driver for the GPU, let it install and attempt to install the graphics drivers
