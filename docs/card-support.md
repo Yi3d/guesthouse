@@ -21,7 +21,7 @@ Linux hosts require the kernel module `/dev/nvidiactl` to be running and the `nv
 
 All cards starting from the GTX 1650 (`turing`) work without issue, including all 2000, 3000, 4000, and 5000 series cards, along side workstation cards like the RTX A1000 and A5500. Mobile chips (laptops) within this range should also work. Older cards are unlikely to work as they are discontinued by NVIDIA (except security updates) and not supported by `nvidia-open`.
 
-#### NVIDIA Cavets
+#### NVIDIA Caveats
 
 ##### Memory Clock Speeds
 
@@ -74,7 +74,7 @@ AMD is generally functional, though still experimental. The target driver versio
 
 All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5000-9000 series and integrated graphics (Phoenix, Strix, etc). Earlier cards and iGPUs starting from Polaris are not currently supported or handled by guesthouse.
 
-#### AMD Cavets
+#### AMD Caveats
 
 ##### Hardware Decoding/Encoding AMD
 
