@@ -6,11 +6,15 @@
 
 #### Windows 
 
-Head to [Releases](https://github.com/ruxnlabs/guesthouse/releases) and obtain the latest windows installer. You'll also need to enable Hyper-V in the optional features in Windows, guesthouse and GPU-PV will not function without it.
+Head to [Releases](https://github.com/ruxnlabs/guesthouse/releases) and obtain the latest windows installer. You'll also need to enable Virtual Machine Platform in the optional features in Windows, which the guesthouse installer will do on setup. See [Windows Host](windows-host.md)
 
 #### Linux
 
-See [The Steps](#the-steps)
+For linux hosts, NVIDIA will need the kernel module `/dev/nvidiactl` to be running and the `nvidia-smi` command available on PATH to function. On AMD, linux hosts require `/dev/udmabuf` to be accessible for maximum performance, which usually requires the `kvm` group to be assigned to the user. This information is also mentioned in the document below for GPUs.
+
+The base packages required are `qemu-img swtpm genisoimage 7z`
+
+After which, see [the steps](#the-steps)
 
 ### GPU
 
@@ -22,7 +26,7 @@ All guests wanting GPU acceleration require a supported GPU with their drivers. 
 | AMD | `RDNA1` or later | 26.10.2 (32.0.21045.20006) | `virtio-gpu` |
 | Intel | Lunar Lake or later | 32.0.101.9175 | N/A |
 
-All windows drivers need to be downloaded and given to guesthouse on the virtual machine creation page. While linux kernel drivers require small setup with the terminal in the guest.
+All windows drivers need to be downloaded and given to guesthouse on the virtual machine creation page. While linux kernel drivers/devices require small setup with the terminal in the guest. On CLI you can use `--amd-driver` or `--intel-driver` to specify a windows driver on your computer via the [CLI](headless.md)
 
 If a virtual machine is created without assigning a GPU to it, it will run on the CPU.
 
