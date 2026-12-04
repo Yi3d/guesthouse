@@ -74,6 +74,8 @@ AMD is generally functional, though still experimental. The target driver versio
 
 All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5000-9000 series and integrated graphics (Phoenix, Strix, etc). Earlier cards and iGPUs starting from Polaris are not currently supported or handled by guesthouse.
 
+On iGPUs, a portion of the hardware reserved memory (acting as VRAM) will be given to the guest.
+
 #### AMD Caveats
 
 ##### Hardware Decoding/Encoding AMD
