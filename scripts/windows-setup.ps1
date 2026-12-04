@@ -4,6 +4,7 @@
 #                                                                      [-App FOLDER] [-NoApp] [-Payload FOLDER]
 #                                                                      [-RemotemanFrom FOLDER] [-RemotemanUnpinned]
 #                                                                      [-NoScreen]
+#                                                                      [-DisplayDriver FOLDER] [-BuildDisplayDriver]
 # 1. builds the service, the serial relay and hcs-boot (cargo, release);
 # 2. finds the app's files, unless -NoApp says not to: -App FOLDER if given, else what
 #    windows\app\stage.ps1 makes if that is there, else guesthouse-app.exe in target\release
@@ -25,12 +26,16 @@
 #    workspace has the guesthouse-guest-share package, and says so when it doesn't;
 # 4. gathers the files to install (the payload) in the out folder's payload\:
 #      guesthouse-service.exe, guesthouse-serial-relay.exe (it has to be beside the service),
+#      guesthouse-viewer.exe (beside the service too: it starts it, for each machine's own screen),
 #      guesthouse-hcs-boot.exe, setup.ps1 (windows\installer), LICENSE, THIRD-PARTY.md (with the
 #      remoteman files this installer carries added at its end), GPL-3.0.txt (the GPL 3 that
 #      FFmpeg's LGPL 3 builds on), app\ (the app and the Windows App Runtime beside it),
 #      screen\remoteman-host-setup.exe (as it is: the service runs it in each Windows guest),
 #      viewer\ (the viewer's zip unpacked, remoteman.exe in it: the app starts that), and
 #      guest\nvapi64.dll (the NVAPI wrapper the service gives a guest on an NVIDIA card),
+#      guest\guesthouse-screen-helper.exe (a Windows guest's session helper for that screen),
+#      guest\display-driver\ (the display driver a Windows guest's screen comes from, with its
+#      licences: see -DisplayDriver),
 #      guest\guesthouse-guest-share.exe and guest\winfsp.msi (as it is) with guest\WinFsp-License.txt
 #      (what the service gives a guest with a shared folder), and WinFsp's licence in THIRD-PARTY.md;
 # 5. builds the installer (windows\setup) and packs the Windows App Runtime its pages
@@ -39,9 +44,20 @@
 #    the Windows host's, from windows\version.txt, unless -Version says otherwise), with
 #    guesthouse-setup-VERSION.exe.sha256 beside it ("<hex>  <file>"): the two files to publish.
 # -Payload FOLDER packs that folder as the payload instead of steps 1 to 4 (it must have setup.ps1).
+# -DesktopFiles FOLDER adds guest\linux-desktop: a folder for each Linux release a guest may have a
+#    desktop on, named DISTRO-RELEASE (ubuntu-26.04, fedora-45), each with ghkms-mesa.tar.gz
+#    (Guesthouse's Mesa, built on that release) and guesthouse-presenter. Without it New machine
+#    says a desktop can't be had on that release yet. guest/linux/desktop-files/build.sh makes
+#    them in a plain guest of that release.
+# -DisplayDriver FOLDER is a build of guest\drivers\windows-display, its GuesthouseDisplay.dll and
+#    GuesthouseDisplay.inf, which aren't in git (that folder's BUILDING.md says how they're built).
+#    -BuildDisplayDriver builds them here instead, with a Visual Studio that has the WDK. With
+#    neither the installer has no display driver, and this says so: the Windows guests of a PC it is
+#    installed on have no screen in the app.
 # docs/windows-host.md says how to try the result.
 param([string]$Version = '', [string]$Out = '', [string]$App = '', [string]$Payload = '', [switch]$NoApp,
-      [string]$RemotemanFrom = '', [switch]$RemotemanUnpinned, [switch]$NoScreen)
+      [string]$RemotemanFrom = '', [switch]$RemotemanUnpinned, [switch]$NoScreen, [string]$DesktopFiles = '',
+      [string]$DisplayDriver = '', [switch]$BuildDisplayDriver)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 if (-not $Out) { $Out = Join-Path $root 'target\installer' }
@@ -64,6 +80,45 @@ function Invoke-Native([string]$What, [scriptblock]$Command) {
 }
 
 function Get-Sha256([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
+
+# The two files a build of the display driver is.
+$displayDriverFiles = 'GuesthouseDisplay.dll', 'GuesthouseDisplay.inf'
+
+# Builds the display driver as its BUILDING.md does, with the newest Visual Studio here, and gives
+# the folder its DLL and INF are in.
+function Build-DisplayDriver {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $msbuild = $null
+    if (Test-Path -LiteralPath $vswhere) {
+        $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+    }
+    if (-not $msbuild) { throw 'There is no MSBuild here to build the display driver with. Build it as guest\drivers\windows-display\BUILDING.md says, and give -DisplayDriver FOLDER.' }
+    $source = Join-Path $root 'guest\drivers\windows-display'
+    Invoke-Native 'the display driver build' {
+        & $msbuild (Join-Path $source 'GuesthouseDisplay.sln') /m /p:Configuration=Release /p:Platform=x64 /p:SignMode=Off
+    }
+    $built = Get-ChildItem -Recurse -LiteralPath $source -Filter 'GuesthouseDisplay.inf' |
+        Where-Object { $_.FullName -match '\\x64\\Release\\' -and (Test-Path (Join-Path $_.DirectoryName 'GuesthouseDisplay.dll')) } |
+        Select-Object -First 1
+    if (-not $built) { throw 'The display driver build left no GuesthouseDisplay.dll and .inf in x64\Release.' }
+    $built.DirectoryName
+}
+
+# The display driver's two files and its licences into the payload's guest\display-driver, which the
+# service gives every Windows guest.
+function Add-DisplayDriver([string]$From, [string]$Payload) {
+    $to = Join-Path $Payload 'guest\display-driver'
+    New-Item -ItemType Directory -Force $to | Out-Null
+    foreach ($name in $displayDriverFiles) {
+        $file = Join-Path $From $name
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "$From has no $name" }
+        Copy-Item -LiteralPath $file $to
+    }
+    foreach ($name in 'LICENSE', 'LICENSE-MS-PL') {
+        Copy-Item -LiteralPath (Join-Path $root "guest\drivers\windows-display\$name") $to
+    }
+    Write-Output "The display driver comes from $From ($(($displayDriverFiles | ForEach-Object { Get-Sha256 (Join-Path $to $_) }) -join ', '))."
+}
 
 # shared\remote-view\remoteman.json: the version of remoteman this installer carries, where its release files
 # are, and each file's name and SHA-256.
@@ -265,10 +320,18 @@ try {
         $pin = $null
         if ($NoScreen) { Write-Output 'No screen: -NoScreen was given.' } else { $pin = Read-Pin }
         $winfspPin = Read-WinfspPin
+        if ($DisplayDriver -and $BuildDisplayDriver) { throw 'Give -DisplayDriver FOLDER or -BuildDisplayDriver, not both.' }
+        if ($DisplayDriver) {
+            foreach ($name in $displayDriverFiles) {
+                if (-not (Test-Path -LiteralPath (Join-Path $DisplayDriver $name) -PathType Leaf)) { throw "$DisplayDriver has no $name" }
+            }
+        } elseif ($BuildDisplayDriver) {
+            $DisplayDriver = Build-DisplayDriver
+        }
 
         Invoke-Native 'the build' {
             cargo build --release --locked -p guesthouse-service -p guesthouse-host-windows -p guesthouse-hcs-boot `
-                -p guesthouse-nvapi-shim
+                -p guesthouse-nvapi-shim -p guesthouse-screen-windows -p guesthouse-screen-helper
         }
         # The program a Windows guest mounts its shared folder with. Its package may not be in the
         # workspace yet, and then the installer is built without it.
@@ -309,14 +372,31 @@ try {
         $Payload = Join-Path $Out 'payload'
         if (Test-Path $Payload) { Remove-Item -Recurse -Force $Payload }
         New-Item -ItemType Directory -Force $Payload | Out-Null
-        foreach ($exe in 'guesthouse-service.exe', 'guesthouse-serial-relay.exe', 'guesthouse-hcs-boot.exe') {
+        foreach ($exe in 'guesthouse-service.exe', 'guesthouse-serial-relay.exe', 'guesthouse-viewer.exe', 'guesthouse-hcs-boot.exe') {
             Copy-Item (Join-Path $release $exe) $Payload
         }
         Copy-Item (Join-Path $root 'windows\installer\setup.ps1'), (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD-PARTY.md') $Payload
         New-Item -ItemType Directory -Force (Join-Path $Payload 'guest') | Out-Null
         Copy-Item (Join-Path $release 'nvapi64.dll') (Join-Path $Payload 'guest')
+        Copy-Item (Join-Path $release 'guesthouse-screen-helper.exe') (Join-Path $Payload 'guest')
         if ($shareExe) { Copy-Item $shareExe (Join-Path $Payload 'guest') }
+        if ($DesktopFiles) {
+            foreach ($release in Get-ChildItem -Directory $DesktopFiles) {
+                foreach ($file in 'ghkms-mesa.tar.gz', 'guesthouse-presenter') {
+                    if (-not (Test-Path (Join-Path $release.FullName $file))) { throw "$($release.FullName) has no $file" }
+                }
+                $to = Join-Path $Payload "guest\linux-desktop\$($release.Name)"
+                New-Item -ItemType Directory -Force $to | Out-Null
+                Copy-Item (Join-Path $release.FullName '*') $to
+            }
+        }
         Add-Winfsp $winfspPin $Payload
+        if ($DisplayDriver) {
+            Add-DisplayDriver $DisplayDriver $Payload
+        } else {
+            Write-Warning ('This installer has no display driver, so the Windows guests of a PC it is installed on have no screen ' +
+                'in the app. Give -DisplayDriver FOLDER, a build of guest\drivers\windows-display, or -BuildDisplayDriver.')
+        }
         if ($appFolder) { Copy-Item -Recurse $appFolder (Join-Path $Payload 'app') }
         if ($pin) {
             Copy-Item (Join-Path $root 'windows\installer\GPL-3.0.txt') $Payload

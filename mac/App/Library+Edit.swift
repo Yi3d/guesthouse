@@ -58,6 +58,42 @@ extension Library {
         run { await self.agent.shareScreen(of: machine, on: allowed, rmhost: rmhost) }
     }
 
+    /// Turns sharing copied text with the machine on or off. A window that is open follows at once.
+    func setClipboard(_ machine: Machine, shared: Bool) {
+        if let problem = Core.setClipboard(machine: machine.agentID, on: shared) {
+            requestProblem = problem
+            return
+        }
+        reload()
+    }
+
+    /// Turns the machine's sound on or off. It takes effect when the machine next starts.
+    func setSound(_ machine: Machine, on: Bool) {
+        if let problem = Core.setSound(machine: machine.agentID, on: on) {
+            requestProblem = problem
+            return
+        }
+        reload()
+    }
+
+    /// Turns starting the machine when Guesthouse opens at login on or off.
+    func setStartWithPC(_ machine: Machine, on: Bool) {
+        if let problem = Core.setStartWithPC(machine: machine.agentID, on: on) {
+            requestProblem = problem
+            return
+        }
+        reload()
+    }
+
+    /// Sets a Linux machine's way to the GPU, `pvg` or `kosm`. It takes effect when the machine next starts.
+    func setGuestGraphics(_ machine: Machine, to way: String) {
+        if let problem = Core.setGuestGraphics(machine: machine.agentID, to: way) {
+            requestProblem = problem
+            return
+        }
+        reload()
+    }
+
     /// Opens pairing for the next new device, for a short time. The agent closes it again.
     func pairNewDevice(_ machine: Machine) {
         let rmhost = self.rmhost.path

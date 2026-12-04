@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
+@preconcurrency import Metal
 import Observation
 import os
 
@@ -53,6 +54,12 @@ final class AgentModel {
     private(set) var olderAgent: OlderAgent?
     /// Told when an older agent with machines is found, so the library can say so in the window.
     @ObservationIgnored var onOlderAgent: (OlderAgent) -> Void = { _ in }
+    /// Told when launchd cannot start the agent and registering it again did not help.
+    @ObservationIgnored var onAgentStuck: () -> Void = {}
+    /// Told when a live machine changes state (`oldState` -> `newStatus`).
+    @ObservationIgnored var onMachineTransition: (_ id: String, _ oldState: String?, _ newStatus: MachineStatus) -> Void = { _, _, _ in }
+    /// Told when an install changes state (`oldState` -> `newInstall`).
+    @ObservationIgnored var onInstallTransition: (_ id: String, _ oldState: String?, _ newInstall: InstallStatus) -> Void = { _, _, _ in }
 
     @ObservationIgnored private var link: AgentLink?
     @ObservationIgnored private var nextID = 0
@@ -62,6 +69,10 @@ final class AgentModel {
     @ObservationIgnored private var awaitingOlder = false
     @ObservationIgnored private var olderPID: Int32 = 0
     @ObservationIgnored private var askedAboutOlder = false
+    /// Registrations made since the agent last answered, so that the retries are bounded across
+    /// the app's repeated attempts to connect.
+    @ObservationIgnored private var registrationsSinceAnswer = 0
+    @ObservationIgnored private var toldAboutStuckAgent = false
     @ObservationIgnored private let log = Logger(subsystem: "com.ruxn.guesthouse", category: "agent")
 
     func status(of machine: Machine) -> MachineStatus {
@@ -90,8 +101,14 @@ final class AgentModel {
     }
 
     /// `scale` is what a Linux guest draws its desktop at: 2 for Sharp, 1 for Standard.
-    func start(_ machine: Machine, qemu: String, rmhost: String?, pvgHost: String?, scale: Int) async -> String? {
-        var request: [String: Any] = ["op": "start", "machine": machine.agentID, "scale": scale]
+    /// `refreshHz` is the host display's maximum refresh rate in Hz. `guestGraphics` is a Linux
+    /// machine's way to the GPU, `pvg` or `kosm`; nil tells the guest nothing.
+    func start(
+        _ machine: Machine, qemu: String, rmhost: String?, pvgHost: String?, scale: Int, refreshHz: Int,
+        guestGraphics: String?
+    ) async -> String? {
+        var request: [String: Any] = ["op": "start", "machine": machine.agentID, "scale": scale, "refresh_hz": refreshHz]
+        if let guestGraphics { request["guest_graphics"] = guestGraphics }
         if !qemu.isEmpty { request["qemu"] = qemu }
         if let rmhost { request["rmhost"] = rmhost }
         if let pvgHost { request["pvg_host"] = pvgHost }
@@ -124,11 +141,15 @@ final class AgentModel {
     /// the machine's id, or why it did not start.
     func install(
         name: String, guest: String, file: String?, qemu: String?, pvgHost: String?,
-        sizes: InstallSizes? = nil, password: String? = nil, desktop: String? = nil
+        sizes: InstallSizes? = nil, account: String? = nil, password: String? = nil,
+        desktop: String? = nil, remoteDesktop: Bool = false, ssh: Bool = false
     ) async -> (id: String?, error: String?) {
         var request: [String: Any] = ["op": "install", "name": name, "guest": guest]
         if let desktop { request["desktop"] = desktop }
+        if let account, !account.isEmpty { request["account"] = account }
         if let password { request["password"] = password }
+        if remoteDesktop { request["remote_desktop"] = true }
+        if ssh { request["ssh"] = true }
         if let sizes {
             request["cores"] = sizes.cores
             request["memory_mb"] = sizes.memoryGB * 1024
@@ -151,6 +172,24 @@ final class AgentModel {
 
     func installCancel(machine: String) async -> String? {
         await ask(["op": "install_cancel", "machine": machine]).error
+    }
+
+    /// Reinstalls an existing stopped machine in place, erasing its disk and snapshots.
+    func startOver(
+        machine: String, guest: String?, file: String?, qemu: String?, pvgHost: String?,
+        account: String?, password: String?, desktop: String?, remoteDesktop: Bool, ssh: Bool
+    ) async -> String? {
+        var request: [String: Any] = ["op": "start_over", "machine": machine]
+        if let guest { request["guest"] = guest }
+        if let file { request["file"] = file }
+        if let qemu { request["qemu"] = qemu }
+        if let pvgHost { request["pvg_host"] = pvgHost }
+        if let account, !account.isEmpty { request["account"] = account }
+        if let password { request["password"] = password }
+        if let desktop { request["desktop"] = desktop }
+        if remoteDesktop { request["remote_desktop"] = true }
+        if ssh { request["ssh"] = true }
+        return await ask(request, timeout: .seconds(15)).error
     }
 
     /// Where one install stands, asked of the agent.
@@ -176,6 +215,15 @@ final class AgentModel {
     func sendShutDownWithoutAnswer(_ machine: Machine) {
         nextID += 1
         link?.send(#"{"v":1,"id":\#(nextID),"op":"shutdown","machine":"\#(machine.agentID)"}"#)
+    }
+
+    /// Queries the launchd agent for `service`'s shared Metal sync event handle (if running over XPC).
+    func fetchFrameSyncEvent(service: String, completion: @escaping @Sendable (MTLSharedEventHandle?) -> Void) {
+        guard let link else {
+            completion(nil)
+            return
+        }
+        link.fetchFrameSyncEvent(service: service, completion: completion)
     }
 
     // MARK: Connecting
@@ -205,10 +253,20 @@ final class AgentModel {
             case .ready:
                 let over = String(localized: "launchd, over XPC")
                 var found = await adopt(XPCLink(onLine: lineHandler, onClose: closeHandler), route: over)
-                // Enabled, and nobody answers: launchd may hold no job for it. One more try then.
-                if found == .none, await AgentLauncher.registerAgainIfLost() {
+                // Enabled, and nobody answers: launchd may hold no job for it, or a job that cannot
+                // start. Registering again mends both, the second only once macOS has let go of
+                // its old record (`AgentRecovery.pause`); a few tries, then the person is told.
+                while found == .none {
+                    let job = await AgentLauncher.job()
+                    let next = AgentRecovery.decide(job: job, registrationsDone: registrationsSinceAnswer)
+                    if next == .giveUp { tellAboutStuckAgent() }
+                    guard next == .registerAgain else { break }
+                    try? await Task.sleep(for: AgentRecovery.pause(job: job, registrationsDone: registrationsSinceAnswer))
+                    guard await AgentLauncher.registerAgain(because: job) else { break }
+                    registrationsSinceAnswer += 1
                     found = await adopt(XPCLink(onLine: lineHandler, onClose: closeHandler), route: over)
                 }
+                if found != .none { registrationsSinceAnswer = 0 }
                 switch found {
                 case .taken: return .taken
                 case .replaced: return .replaced
@@ -243,6 +301,15 @@ final class AgentModel {
         }
         route = String(localized: "The agent did not start")
         return .none
+    }
+
+    /// Says once, in the window, that launchd would not start the agent, however it was registered.
+    private func tellAboutStuckAgent() {
+        route = String(localized: "launchd could not start the agent")
+        guard !toldAboutStuckAgent else { return }
+        toldAboutStuckAgent = true
+        log.error("launchd could not start the agent after \(AgentRecovery.registrationsAllowed) registrations")
+        onAgentStuck()
     }
 
     private func socketRoute(_ why: String?) -> String {
@@ -403,8 +470,10 @@ final class AgentModel {
         guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return }
         if object["event"] as? String == "install" {
             if let install = InstallStatus(json: object) {
+                let oldState = installs[install.machine]?.state
                 installs[install.machine] = install
                 if LaunchOptions.printStates { print(install.printLine()) }
+                onInstallTransition(install.machine, oldState, install)
                 onChange()
             }
             return
@@ -419,10 +488,12 @@ final class AgentModel {
         }
         if object["event"] as? String == "state" {
             if let machine = object["machine"] as? String, let status = Self.status(from: object) {
+                let oldState = statuses[machine]?.state ?? "off"
                 statuses[machine] = status == .off ? nil : status
                 if LaunchOptions.printStates {
                     print("state: \(machine) \(status.state)\(status.reason.map { ": \($0)" } ?? "")")
                 }
+                onMachineTransition(machine, oldState, status)
                 onChange()
             }
             return

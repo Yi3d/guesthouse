@@ -16,6 +16,7 @@ struct MachineStatusTests {
     @Test func aShutdownThatStalledWarnsOfForceOff() {
         let stalled = MachineStatus(state: "stopping_stalled", reason: nil)
         #expect(stalled.sentence(for: "W").contains("Force Off"))
+        #expect(stalled.sentence(for: "W").contains("from inside"))
     }
 
     @Test func aFailureGivesItsReason() {
@@ -374,6 +375,23 @@ struct ScreenSizingTests {
         let big = WantedScreen.wanted(points: CGSize(width: 9000, height: 5000), sharp: true)
         #expect(big.pixelsWidth == 7680 && big.pixelsHeight == 4320)
     }
+
+    @Test func clampsRefreshRatesIntoDeviceBounds() {
+        #expect(WantedScreen.clampedRefreshHz(0) == 60)
+        #expect(WantedScreen.clampedRefreshHz(-10) == 60)
+        #expect(WantedScreen.clampedRefreshHz(60) == 60)
+        #expect(WantedScreen.clampedRefreshHz(120) == 120)
+        #expect(WantedScreen.clampedRefreshHz(240) == 240)
+        #expect(WantedScreen.clampedRefreshHz(500) == 240)
+
+        let screen = WantedScreen.wanted(points: CGSize(width: 1280, height: 800), sharp: true, refreshHz: 240)
+        #expect(screen.pixelsWidth == 2560)
+        #expect(screen.pixelsHeight == 1600)
+        #expect(screen.refreshHz == 240)
+
+        let defaulted = WantedScreen.wanted(points: CGSize(width: 1280, height: 800), sharp: false)
+        #expect(defaulted.refreshHz == 60)
+    }
 }
 
 struct ProblemTextTests {
@@ -519,5 +537,60 @@ struct ProblemFromCoreTests {
         var without = json
         without["quiet_minutes"] = nil
         #expect(InstallStatus(json: without)?.quietMinutes == nil)
+    }
+}
+
+struct ScreenSubtitleTests {
+    @Test func subtitleSaysStateSizeAndASizeNotTaken() {
+        #expect(ScreenStatus.subtitle(state: "Running", size: nil, sizeNotTaken: false) == "Running")
+        #expect(ScreenStatus.subtitle(state: "Running", size: (1180, 696), sizeNotTaken: false) == "Running · 1180 × 696")
+        #expect(ScreenStatus.subtitle(state: "Running", size: (1180, 696), sizeNotTaken: true)
+            == "Running · 1180 × 696 · Screen size not taken")
+    }
+}
+
+struct EmptyScreenTests {
+    private func empty(_ state: String, refused: String? = nil, seconds: Int = 0) -> ScreenStatus.EmptyScreen {
+        ScreenStatus.emptyScreen(
+            name: "Win", state: MachineStatus(state: state, reason: nil), refusedReason: refused,
+            secondsWithoutPicture: seconds)
+    }
+
+    @Test func aStartingMachineSaysSoWithNoAction() {
+        #expect(empty("starting") == .init(message: "Win is starting. This takes a few seconds.", action: nil))
+    }
+
+    @Test func aMachineThatIsOffOrFailedOffersStart() {
+        #expect(empty("off") == .init(message: "Win is turned off.", action: .start))
+        #expect(empty("failed").action == .start)
+    }
+
+    @Test func aRunningMachineWaitsThenSaysThePictureIsNotComing() {
+        #expect(empty("running", seconds: ScreenStatus.pictureDelay - 1) == .init(message: "No picture yet", action: nil))
+        #expect(empty("running", seconds: ScreenStatus.pictureDelay)
+            == .init(message: "The picture from Win is not coming.", action: .reportProblem))
+    }
+
+    @Test func aMachineThatIsStoppingOffersNothing() {
+        #expect(empty("stopping").action == nil)
+        #expect(empty("stopping_stalled").action == nil)
+    }
+
+    @Test func aRefusedPictureSaysWhy() {
+        #expect(empty("running", refused: "Four programs", seconds: 99) == .init(message: "Four programs", action: nil))
+    }
+}
+
+struct WindowJumpTests {
+    @Test func smallChangesAreNotJumps() {
+        let old = CGRect(x: 100, y: 100, width: 1280, height: 760)
+        #expect(!WindowJump.isJump(from: old, to: old))
+        #expect(!WindowJump.isJump(from: old, to: CGRect(x: 0, y: 0, width: 1282, height: 758)))
+    }
+
+    @Test func aBigChangeInEitherWayIsAJump() {
+        let old = CGRect(x: 1606, y: 100, width: 2224, height: 1383)
+        #expect(WindowJump.isJump(from: old, to: CGRect(x: 0, y: 100, width: 3830, height: 1388)))
+        #expect(WindowJump.isJump(from: old, to: CGRect(x: 1606, y: 100, width: 2224, height: 1300)))
     }
 }

@@ -6,6 +6,7 @@ use super::{Effect, Guard, Pass, Refusal, Shadow, Step, What, Why};
 use crate::memory::GuestMemory;
 use crate::profile::{PAGE_BYTES, PAGE_SHIFT, Profile};
 
+mod early;
 mod rings;
 
 const MEMORY_AT: u64 = 0x4000_0000;
@@ -945,114 +946,6 @@ fn a_surface_s_rows_may_be_rounded_up_to_64_bytes_and_to_nothing_else() {
 // The early framebuffer.
 
 #[test]
-fn a_driver_s_early_framebuffer_is_passed() {
-    let mut play = Play::new();
-    let early = play.profile.registers.early.clone();
-    let bytes = 1280 * 800 * 4;
-    assert_eq!(play.early(early.on, 1), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.mode_index, 3), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.page, page(EARLY_BLOCK)), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.bytes, bytes), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.depth, 32), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.mode, 800 << 16 | 1280), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.on, 0), Ok(Pass::AsItIs));
-}
-
-#[test]
-fn an_early_framebuffer_has_to_be_on_and_lie_in_guest_memory() {
-    let mut play = Play::new();
-    let early = play.profile.registers.early.clone();
-    // Off, the bank keeps nothing, so nothing is passed to it.
-    assert_eq!(play.early(early.page, page(EARLY_BLOCK)), Err(Why::EarlyIsOff));
-    assert_eq!(play.early(early.mode, 480 << 16 | 640), Err(Why::EarlyIsOff));
-    assert_eq!(play.early(early.on, 2), Err(Why::UnknownRegister));
-    assert_eq!(play.early(early.on, 1), Ok(Pass::AsItIs));
-
-    assert_eq!(play.early(early.page, page(OUTSIDE)), Err(Why::EarlyBlock));
-    assert_eq!(play.early(early.page, 0), Err(Why::EarlyBlock));
-    assert_eq!(play.early(early.bytes, 0), Err(Why::EarlyBlock));
-    assert_eq!(play.early(early.bytes, 0x4100), Err(Why::EarlyBlock));
-    // A block that starts in the guest's memory and ends past it, said in either order.
-    let last_page = page(OUTSIDE) - 1;
-    assert_eq!(play.early(early.page, last_page), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.bytes, 0x8000), Err(Why::EarlyBlock));
-    assert_eq!(play.early(early.bytes, 0x4000), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.page, page(EARLY_BLOCK)), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.bytes, 0x40_0000), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.page, last_page), Err(Why::EarlyBlock));
-}
-
-#[test]
-fn an_early_picture_has_to_fit_its_block() {
-    let mut play = Play::new();
-    let early = play.profile.registers.early.clone();
-    play.early(early.on, 1).expect("on");
-    // No block yet.
-    assert_eq!(play.early(early.mode, 480 << 16 | 640), Err(Why::EarlyMode));
-    play.early(early.page, page(EARLY_BLOCK)).expect("the page");
-    play.early(early.bytes, 0x12_C000).expect("640 by 480");
-    assert_eq!(play.early(early.depth, 16), Err(Why::EarlyMode));
-    assert_eq!(play.early(early.mode, 480 << 16 | 640), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.mode, 768 << 16 | 1024), Err(Why::EarlyMode));
-    assert_eq!(play.early(early.mode, 0), Err(Why::EarlyMode));
-    assert_eq!(play.early(early.mode, 480 << 16), Err(Why::EarlyMode));
-    // Off forgets the block, and a reset does.
-    play.early(early.on, 0).expect("off");
-    play.early(early.on, 1).expect("on");
-    assert_eq!(play.early(early.mode, 480 << 16 | 640), Err(Why::EarlyMode));
-    play.early(early.page, page(EARLY_BLOCK)).expect("the page");
-    play.early(early.bytes, 0x12_C000).expect("640 by 480");
-    play.guard.reset().expect("a reset");
-    assert_eq!(play.early(early.mode, 480 << 16 | 640), Err(Why::EarlyIsOff));
-}
-
-#[test]
-fn an_early_block_never_gets_shorter_than_the_picture_shown_from_it() {
-    let mut play = Play::new();
-    let early = play.profile.registers.early.clone();
-    let (big, small) = (800 << 16 | 1280, 480 << 16 | 640);
-    let (big_bytes, small_bytes) = (0x3E_8000, 0x12_C000);
-    play.early(early.on, 1).expect("on");
-    play.early(early.page, page(EARLY_BLOCK)).expect("the page");
-    play.early(early.bytes, big_bytes).expect("1280 by 800");
-    assert_eq!(play.early(early.mode, big), Ok(Pass::AsItIs));
-    // The block as long as a smaller picture, with the larger still shown.
-    assert_eq!(play.early(early.bytes, small_bytes), Err(Why::EarlyBlock));
-    assert_eq!(play.early(early.bytes, PAGE_BYTES as u32), Err(Why::EarlyBlock));
-    // On again while on keeps the picture, as the device may.
-    play.early(early.on, 1).expect("on");
-    assert_eq!(play.early(early.bytes, small_bytes), Err(Why::EarlyBlock));
-    // Another page holds the block as long as it was.
-    let last_page = page(MEMORY_AT + MEMORY_BYTES) - 1;
-    assert_eq!(play.early(early.page, last_page), Err(Why::EarlyBlock));
-    assert_eq!(play.early(early.page, page(EARLY_BLOCK + PAGE_BYTES)), Ok(Pass::AsItIs));
-
-    // A driver's change to the smaller picture, in its order: on, page, bytes, depth, mode. The
-    // shorter block waits for the smaller picture, and the picture changes all the same.
-    play.early(early.on, 1).expect("on");
-    play.early(early.page, page(EARLY_BLOCK)).expect("the page");
-    assert_eq!(play.early(early.bytes, small_bytes), Err(Why::EarlyBlock));
-    play.early(early.depth, 32).expect("the depth");
-    assert_eq!(play.early(early.mode, small), Ok(Pass::AsItIs));
-    assert_eq!(play.early(early.bytes, small_bytes), Ok(Pass::AsItIs));
-    // And back to the larger one.
-    play.early(early.on, 1).expect("on");
-    play.early(early.page, page(EARLY_BLOCK)).expect("the page");
-    assert_eq!(play.early(early.bytes, big_bytes), Ok(Pass::AsItIs));
-    play.early(early.depth, 32).expect("the depth");
-    assert_eq!(play.early(early.mode, big), Ok(Pass::AsItIs));
-
-    // Off forgets the picture. Writes while off are not kept either.
-    play.early(early.on, 0).expect("off");
-    assert_eq!(play.early(early.page, page(EARLY_BLOCK)), Err(Why::EarlyIsOff));
-    play.early(early.on, 1).expect("on");
-    assert_eq!(play.early(early.mode, small), Err(Why::EarlyMode));
-    assert_eq!(play.early(early.bytes, PAGE_BYTES as u32), Ok(Pass::AsItIs));
-}
-
-// A program's work: user tasks and the commands that name them.
-
-#[test]
 fn a_user_task_is_defined_alone_and_kept_when_the_device_says_so() {
     let mut play = Play::with_ring();
     let nothing = play.profile.commands.nothing.number;
@@ -1106,25 +999,25 @@ fn a_user_task_has_an_id_a_size_and_a_root_page_in_guest_memory() {
     // More than a table of one level names: 64 MiB and a page.
     play.send(define, &[1 << 1, 0x0400_4000, 0, page(USER_ROOT)]);
     assert_eq!(play.why(), Some(Why::TaskLayout));
-    // With two levels a task may be 4 GiB, as a driver's are, and no more. Three are not taken.
+    // With two levels a task may be up to most_user_leaves * 64 MiB (16 GiB), and no more. Three are not taken.
     play.put(USER_ROOT, &[page(USER_TABLE), 2]);
-    play.send(define, &[1 << 1, 0x4000, 1, page(USER_ROOT)]);
+    play.send(define, &[1 << 1, 0x4000, 4, page(USER_ROOT)]);
     assert_eq!(play.why(), Some(Why::TaskLayout));
     play.put(USER_ROOT, &[page(USER_TABLE), 3]);
     play.send(define, &[1 << 1, TASK_BYTES, 0, page(USER_ROOT)]);
     assert_eq!(play.why(), Some(Why::TaskLayout));
     play.put(USER_ROOT, &[page(USER_TABLE), 2]);
-    play.send(define, &[255 << 1, 0, 1, page(USER_ROOT)]);
+    play.send(define, &[255 << 1, 0, 4, page(USER_ROOT)]);
     assert_eq!(play.refused, []);
 }
 
 #[test]
-fn a_user_task_of_up_to_4_gib_is_copied_and_one_leaf_more_is_refused() {
+fn a_user_task_of_up_to_16_gib_is_copied_and_one_leaf_more_is_refused() {
     let mut play = Play::with_ring();
     let shape = play.profile.task.clone();
     let number = |address: u64| (address >> PAGE_SHIFT) as u32;
     let leaves = shape.most_user_leaves;
-    assert_eq!(leaves * 4096 * PAGE_BYTES, 4 << 30);
+    assert_eq!(leaves * 4096 * PAGE_BYTES, 16 << 30);
     // Every page of the top names the same page of the lowest level, whose first entry names a
     // page of the guest's and whose last a page of the host's.
     let top: Vec<u32> = (0..leaves).map(|_| page(USER_LEAF)).collect();
@@ -1133,33 +1026,33 @@ fn a_user_task_of_up_to_4_gib_is_copied_and_one_leaf_more_is_refused() {
     play.put(USER_LEAF + PAGE_BYTES - 4, &[number(play.shadow.root())]);
     play.put(USER_ROOT, &[page(USER_TABLE), 2]);
     let define = play.profile.commands.define_task.number;
-    play.send(define, &[3 << 1, 0, 1, page(USER_ROOT)]);
+    play.send(define, &[3 << 1, 0, 4, page(USER_ROOT)]);
     assert_eq!(play.refused, []);
-    assert_eq!(play.memory.word64(USER_ROOT + shape.length_at), Some(4 << 30));
+    assert_eq!(play.memory.word64(USER_ROOT + shape.length_at), Some(16 << 30));
 
-    // The host's top names a page of its own for each of the 64, and each is the guest's copied.
+    // The host's top names a page of its own for each of the 256 leaves, and each is the guest's copied.
     let ours = play.shadow.memory().clone();
     let our_top = play.shadow.task_top(3);
-    for leaf in [0, 15, 16, 63] {
+    for leaf in [0, 15, 64, 128, 255] {
         let our_leaf = play.shadow.task_leaf(3, leaf);
         assert_eq!(ours.word(our_top + leaf * 4), Some(number(our_leaf)), "leaf {leaf}");
         assert_eq!(ours.word(our_leaf), Some(page(GLYPH) | shape.writable), "leaf {leaf}");
         assert_eq!(ours.word(our_leaf + PAGE_BYTES - 4), Some(0), "leaf {leaf}");
     }
-    assert_eq!(ours.word(our_top + leaves * 4), Some(0), "no leaf past 4 GiB");
+    assert_eq!(ours.word(our_top + leaves * 4), Some(0), "no leaf past 16 GiB");
     // Work in the last page of the task, which a buffer's address reaches by the last leaf.
-    play.run(3, &[], &[((4 << 30) - 0x4000, 8)]);
+    play.run(3, &[], &[((16 << 30) - 0x4000, 8)]);
     assert_eq!(play.refused, []);
-    play.run(3, &[], &[(4 << 30, 8)]);
+    play.run(3, &[], &[(16 << 30, 8)]);
     assert_eq!(play.why(), Some(Why::OutsideTheTask));
 
     // A page more, or a leaf more, is a task this host can't copy.
     play.put(USER_TABLE + leaves * 4, &[page(USER_LEAF)]);
-    for (low, high) in [(0x4000, 1), (0x400_0000, 1)] {
+    for (low, high) in [(0x4000, 4), (0x400_0000, 4)] {
         play.send(define, &[4 << 1, low, high, page(USER_ROOT)]);
         assert_eq!(play.why(), Some(Why::TaskLayout), "{high:#x}{low:08x}");
     }
-    // The next task's pages lie behind the 64 leaves, and the first task left them alone.
+    // The next task's pages lie behind the 256 leaves, and the first task left them alone.
     assert_eq!(play.shadow.task_root(4), play.shadow.task_leaf(3, leaves));
 }
 

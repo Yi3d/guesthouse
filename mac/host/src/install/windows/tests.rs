@@ -218,4 +218,74 @@ fn the_first_logon_command_fits_in_what_windows_takes_and_avoids_char_plus_strin
     assert!(text.contains("-FileSystemLabel RUXN"));
     let script = first_logon_script();
     assert!(script.contains("bcdedit /set testsigning on") && script.contains(marker::DRIVER_INSTALLED));
+    assert!(script.contains("foreach ($name in 'netkvm.inf')") && script.contains("pnputil /add-driver"));
+}
+
+/// The first logon installs virtio-win's drivers and the clipboard's helper only once the graphics
+/// driver is in the store, and before it says it is done and restarts. Neither can fail it. The
+/// serial driver and the helper go in through their update entries, whose result lines it passes
+/// on, so the Mac records both as in.
+#[test]
+fn the_first_logon_installs_the_serial_driver_and_the_clipboard_helper_before_it_restarts() {
+    use crate::driver_update::carrier::{CLIPBOARD_HELPER, VIRTIO_SERIAL};
+    let script = first_logon_script();
+    let at = |what: &str| script.find(what).unwrap_or_else(|| panic!("{what} is not in the script"));
+    let store_checked = at("0xnostore");
+    let drivers = at("pnputil /add-driver $virtioInf");
+    let entries = at(&format!("foreach ($name in '{}', '{}')", VIRTIO_SERIAL.file, CLIPBOARD_HELPER.file));
+    let done = at(&format!("Say $d '{}'", marker::DRIVER_INSTALLED));
+    assert!(store_checked < drivers && drivers < entries && entries < done && done < at("shutdown /r"));
+    let run = at("-File ('{0}:\\{1}' -f $d, $name) -Drive $d 2>$null");
+    assert!(entries < run && run < done);
+    assert!(script[run..done].contains("Where-Object { $_.StartsWith('guesthouse: ') }"));
+    assert!(script[run..done].contains("if ($said) { Say $d $said }"));
+    assert!(!script[entries..done].contains("exit"), "the entries cannot end the first logon");
+    let names: Vec<&str> = clipboard_files().iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        [CLIPBOARD_SOURCE_FILE, CLIPBOARD_INSTALL_FILE, VIRTIO_SERIAL.file, CLIPBOARD_HELPER.file]
+    );
+}
+
+/// The helper speaks to the port the Mac's QEMU line names, with the core's limit, and its install
+/// script compiles the source it is put beside on the stick and starts it at every sign-in.
+#[test]
+fn the_clipboard_helper_matches_the_mac_s_port_and_limits_and_is_installed_for_every_sign_in() {
+    let files = clipboard_helper_files();
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, [CLIPBOARD_SOURCE_FILE, CLIPBOARD_INSTALL_FILE]);
+    let (source, install) = (files[0].1, files[1].1);
+    let port = format!(r#"@"\\.\Global\{}""#, crate::clipboard::PORT_NAME);
+    assert!(source.contains(&port), "the helper opens {port}");
+    assert_eq!(guesthouse_clipboard_core::MOST_CLIPBOARD_TEXT, 1 << 20);
+    assert!(source.contains("MostTextBytes = 1 << 20;"));
+    assert!(source.contains("AddClipboardFormatListener") && source.contains("TextDataFormat.UnicodeText"));
+    assert!(source.contains(r#""{\"hello\":1}\n""#));
+    assert!(install.contains(&format!("Join-Path $PSScriptRoot '{CLIPBOARD_SOURCE_FILE}'")));
+    assert!(install.contains(r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"));
+    assert!(install.contains("-OutputType WindowsApplication"));
+    // C# 5 is all the compiler that comes with Windows speaks: no `$"..."` or `?.`.
+    assert!(!source.contains("$\"") && !source.contains("?."));
+}
+
+#[test]
+fn the_first_logon_keeps_the_display_on_so_a_power_button_press_is_not_spent_waking_it() {
+    let script = first_logon_script();
+    assert!(script.contains("powercfg /change monitor-timeout-ac 0"));
+    assert!(script.contains("powercfg /change monitor-timeout-dc 0"));
+    assert!(script.find("monitor-timeout").unwrap() < script.find("bcdedit").unwrap());
+}
+
+#[test]
+fn the_first_logon_registers_the_start_time_task_before_the_driver_and_the_first_start_says_its_version() {
+    use crate::driver_update::{report, windows_task};
+    let logon = first_logon_script();
+    let register = logon
+        .find(&format!(r#"-File ("{{0}}:\{}" -f $d) -Register"#, windows_task::START_TASK_FILE))
+        .expect("the task is registered from the stick");
+    assert!(register < logon.find("install.ps1").unwrap(), "a failed driver still leaves the task");
+    let start = first_start_script();
+    assert!(start.contains("function Get-GuesthouseDriverVersion"));
+    let version = start.find(&format!("'{} '", report::version_line_start())).unwrap();
+    assert!(version < start.find(marker::FIRST_START).unwrap(), "said before the install stops listening");
 }

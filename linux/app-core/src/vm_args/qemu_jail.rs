@@ -5,6 +5,7 @@
 //! stays out, and so does every other VM. What the network may do follows the machine's mode: NAT
 //! is the internet for the guest, so only binds are held to the forwarded ports.
 
+use super::agent_port::AGENT_SOCKET;
 use super::arguments::{MONITOR_SOCKETS, words};
 use super::forwarding_jail::DEVICES as CARD_NODES;
 use super::ubuntu::{FORWARDED_INPUT_SOCKET, FRAMES_SOCKET};
@@ -171,7 +172,7 @@ impl VmPlan {
         // Moonlight's for Sunshine's video, so its replies can go to any port. The guest still
         // can't start anything of its own: the restricted network drops it. The remote view's
         // forward is on a port QEMU picks, which the first word lets it bind.
-        let any_udp_forward = !udp_forwards.is_empty() || self.remote_view_forward;
+        let any_udp_forward = !udp_forwards.is_empty() || self.qemu_carries_remote_view();
         let udp_send = if any_udp_forward { Ports::Any } else { Ports::Only(vec![DNS_PORT]) };
         let mut udp_bind = vec![EPHEMERAL_PORT];
         udp_bind.extend(udp_forwards);
@@ -188,6 +189,7 @@ impl VmPlan {
     fn private_places(&self) -> Vec<PathBuf> {
         let mut places: Vec<PathBuf> = std::env::var_os("HOME").map(PathBuf::from).into_iter().collect();
         places.extend([&self.disk, &self.vars].iter().filter(|path| !path.is_empty()).map(PathBuf::from));
+        places.extend(self.extra_disks.iter().map(|disk| PathBuf::from(&disk.path)));
         places.push(self.run_folder.clone());
         places
     }
@@ -204,7 +206,8 @@ impl VmPlan {
                 install.kernel.clone(),
                 install.initrd.clone(),
             ],
-            Boot::Gpu | Boot::Ubuntu(_) | Boot::Macos(_) | Boot::Android(_) => Vec::new(),
+            Boot::Gpu => self.mounted_iso.iter().map(PathBuf::from).collect(),
+            Boot::Ubuntu(_) | Boot::Macos(_) | Boot::Android(_) => Vec::new(),
         };
         files.into_iter().filter(|file| !file.as_os_str().is_empty()).collect()
     }
@@ -249,8 +252,12 @@ impl VmPlan {
             plan.grant(Grant::Device, device);
         }
         // A throwaway run's disk is the overlay QEMU is handed open, and its own disk is a backing file.
-        if self.throwaway.is_none() {
+        // A system drive is handed open too.
+        if self.throwaway.is_none() && self.system_drive.is_none() {
             plan.grant(Grant::Write, &self.disk);
+        }
+        for disk in &self.extra_disks {
+            plan.grant(Grant::Write, &disk.path);
         }
         if self.is_gpu()
             && let Some(disc) = self.driver_disc.as_ref().or(self.tools_disc.as_ref())
@@ -283,8 +290,14 @@ impl VmPlan {
         if let Some(disk) = &self.throwaway {
             backing_files.push(PathBuf::from(disk));
         }
-        let disk = Path::new(self.throwaway.as_ref().unwrap_or(&self.disk));
-        backing_files.extend(checked_chain(disk, &self.backing_files)?);
+        // A drive is all data, with no header to name a file.
+        if self.system_drive.is_none() {
+            let disk = Path::new(self.throwaway.as_ref().unwrap_or(&self.disk));
+            backing_files.extend(checked_chain(disk, &self.backing_files)?);
+        }
+        for extra in &self.extra_disks {
+            checked_chain(Path::new(&extra.path), &[])?;
+        }
         // A throwaway run's Android data disk is an overlay on the machine's own, which stands alone.
         if let Some(boot) = self.android_boot() {
             let base = boot.data_base.iter().map(|base| BackingFile {
@@ -454,8 +467,9 @@ impl VmPlan {
     }
 
     /// The unix sockets the launcher opens for QEMU, if it opens them, each at its descriptor. All are
-    /// in the run folder: the monitors, the daemon's for a Windows guest, the virtual TPM's, and for
-    /// the forwarded GPU the guest's input and the socket its frames are offered on.
+    /// in the run folder: the monitors, the daemon's for a Windows guest, the virtual TPM's, for
+    /// the forwarded GPU the guest's input and the socket its frames are offered on, and the Windows
+    /// agent's port.
     fn unix_sockets(&self) -> Vec<UnixSocket> {
         if !self.passes_unix_sockets() {
             return Vec::new();
@@ -476,6 +490,9 @@ impl VmPlan {
                 files.push(listening(FORWARDED_INPUT_SOCKET));
             }
             files.push(listening(FRAMES_SOCKET));
+        }
+        if self.has_agent_port() {
+            files.push(listening(AGENT_SOCKET));
         }
         let at_descriptors = files.into_iter().zip(FIRST_UNIX_FD..);
         at_descriptors

@@ -9,7 +9,8 @@
 //!   port, and exits with Windows' error code if it failed. It signs nothing.
 //! - `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`: the kernel driver, already signed.
 //! - `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`: the user-mode driver and what
-//!   it draws with (the INF's `[SourceDisksFiles]`), already signed in the catalog.
+//!   it draws with (the INF's `[SourceDisksFiles]`), already signed in the catalog. A newer
+//!   package also has `ADDED`'s files (D3D12, Vulkan, OpenGL, and the 32-bit set).
 //! - `ruxn-driver.cer`: the public certificate the driver is signed with, and nothing private.
 //!
 //! and a manifest, `guesthouse-windows-driver-latest.json`, published beside them:
@@ -48,9 +49,10 @@
 //! (`make-package.sh` with Debian's cloud image as its build VM): its Mesa is built against
 //! Debian's libraries and its `install.sh` takes Debian 13 alone. It is served from a project of
 //! its own, `files.ruxn.com/p/guesthouse-linux-driver-debian/`, as its files have the same names
-//! as Ubuntu's, under a manifest of the same name, which the guest reads by that name. Nothing
-//! publishes it yet; until something does, the driver step says the download failed and offers to
-//! open Debian without it, and `GUESTHOUSE_DRIVER_DIR` names a folder made by hand.
+//! as Ubuntu's, under a manifest of the same name, which the guest reads by that name. The same
+//! workflow, `linux-package.yml`, builds it in a Debian 13 container and publishes it there. When
+//! it isn't up, the driver step says the download failed and offers to open Debian without it, and
+//! `GUESTHOUSE_DRIVER_DIR` names a folder made by hand.
 
 use super::fetch::{self, FetchError, Outcome, Request, Transport};
 use serde::Deserialize;
@@ -60,10 +62,11 @@ use std::path::{Path, PathBuf};
 /// Where the owner's file site serves the Linux driver's package: a project of its own, published by
 /// `.github/workflows/linux-package.yml`.
 pub const LINUX_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver/";
-/// Where it would serve the Fedora guest's package (RPMs): a project of its own, published by
-/// nothing yet.
+/// Where it serves the Fedora guest's package (RPMs): a project of its own, published by
+/// `.github/workflows/linux-package.yml`.
 pub const LINUX_FEDORA_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver-fedora/";
-/// Where it would serve the Debian guest's package: a project of its own, published by nothing yet.
+/// Where it serves the Debian guest's package: a project of its own, published by
+/// `.github/workflows/linux-package.yml`.
 pub const LINUX_DEBIAN_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver-debian/";
 /// Where it serves the Windows driver's package: a project of its own, published by
 /// `.github/workflows/windows-pvg.yml`.
@@ -85,6 +88,28 @@ pub const REQUIRED: [&str; 9] = [
     "winemetal.dll",
     "ruxndxgi.dll",
     "ruxnd3d11.dll",
+];
+
+/// What the release script ships beyond `REQUIRED`: Direct3D 12, Vulkan and OpenGL for the 64-bit
+/// guest, and the 32-bit set a WoW64 program loads. The INF of a package that has them lists them
+/// in its `[SourceDisksFiles]`, so `pnputil` needs them there. They are not required of a manifest
+/// so that a package published before they existed (nine files, an INF that names only those) is
+/// still fetched, kept and put on the stick. Any file a manifest names is fetched and kept, and
+/// every kept file goes to the guest, so nothing here changes what a newer package delivers.
+/// `release/package.sh`'s `names=` is `REQUIRED` followed by these, which a test holds.
+pub const ADDED: [&str; 12] = [
+    "ruxnd3d12.dll",
+    "ruxnvk.dll",
+    "ruxnvk_icd.json",
+    "ruxngl.dll",
+    "ruxnumd32.dll",
+    "winemetal32.dll",
+    "ruxndxgi32.dll",
+    "ruxnd3d11_32.dll",
+    "ruxnd3d12_32.dll",
+    "ruxnvk32.dll",
+    "ruxnvk32_icd.json",
+    "ruxngl32.dll",
 ];
 
 /// One guest's package: the manifest it is published under, the folder a fetched one is kept in,

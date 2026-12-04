@@ -74,9 +74,9 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
 	info->irq_other = (unsigned long long)a->irq.other;
 	info->ring_on = a->ring.on;
 	info->ring_version = a->ring.version;
-	info->ring_sent = a->ring.sent;
+	info->ring_sent = (unsigned long long)a->ring.sent;
 	info->ring_late = a->ring.late;
-	info->ring_refused = a->ring.refused;
+	info->ring_refused = (unsigned long long)a->ring.refused;
 	info->model = a->full ? 2 : 1;
 	info->vsync_enabled = a->flip.vsync_enabled;
 	info->devices = (unsigned long long)a->counts.devices;
@@ -152,6 +152,37 @@ static void fill_pvg_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_pvg_info *
 	info->mapper_power_downs = (unsigned long long)a->pvg->screen.mapper_power_downs;
 	info->mapper_started = (unsigned long long)a->pvg->screen.mapper_started;
 	info->flip_failures_before_power_up = a->flip.failures_before_power_up;
+	{
+		const RUXNWDDM_CHILD_STATS *s = &a->ring.stats;
+		struct ruxnwddm_escape_child_stats *c = &info->child;
+
+		c->queue_calls = s->queue_calls;
+		c->queue_stalled = s->queue_stalled;
+		c->space_waits = s->space_waits;
+		c->space_us = s->space_us;
+		c->space_max_us = s->space_max_us;
+		c->lock_waits = s->lock_waits;
+		c->lock_us = s->lock_us;
+		c->wait_calls = s->wait_calls;
+		c->wait_us = s->wait_us;
+		c->wait_max_us = s->wait_max_us;
+		c->irq_children = s->irq_children;
+		c->irq_stamps = s->irq_stamps;
+		c->irq_first_qpc = s->irq_first_qpc;
+		c->irq_last_qpc = s->irq_last_qpc;
+		for (ULONG i = 0; i < RUXNWDDM_LATENCY_BUCKETS; i++)
+			c->latency[i] = s->latency[i];
+		c->latency_max_us = s->latency_max_us;
+		c->qpc_frequency = s->qpc_frequency;
+		info->wake_none = s->wake_none;
+		for (ULONG i = 0; i < RUXNWDDM_WAKE_BUCKETS; i++)
+			info->wake_waiters[i] = s->wake_waiters[i];
+		info->wake_sleeps = s->sleeps;
+		info->wake_missed = s->wake_missed;
+		info->wake_missed_us = s->wake_missed_us;
+		info->wake_space_missed = s->space_wake_missed;
+		info->wake_space_missed_us = s->space_wake_missed_us;
+	}
 	for (ULONG i = 0; i < RUXNWDDM_SUBMIT_PROCESSES; i++) {
 		info->submit_pid[i] = a->pvg->submit_pid[i];
 		info->submit_done[i] = a->pvg->submit_done[i];
@@ -268,6 +299,22 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 			return STATUS_BUFFER_TOO_SMALL;
 		status = ruxnwddm_blt_dest(a, (struct ruxnwddm_escape_blt_dest *)header);
 		break;
+	case RUXNWDDM_ESCAPE_MY_SURFACES:
+		if (size < sizeof(struct ruxnwddm_escape_my_surfaces))
+			return STATUS_BUFFER_TOO_SMALL;
+		ruxnwddm_my_surfaces_fill(a, (struct ruxnwddm_escape_my_surfaces *)header);
+		status = STATUS_SUCCESS;
+		break;
+	case RUXNWDDM_ESCAPE_CHILD_RINGS:
+		if (size < sizeof(struct ruxnwddm_escape_child_rings))
+			return STATUS_BUFFER_TOO_SMALL;
+		if (!caller_is_admin()) {
+			status = STATUS_ACCESS_DENIED;
+			break;
+		}
+		ruxnwddm_child_rings_fill(a, (struct ruxnwddm_escape_child_rings *)header);
+		status = STATUS_SUCCESS;
+		break;
 	case RUXNWDDM_ESCAPE_PVG_INFO: {
 		// As much as the caller has room for: fields are only ever added
 		// at the end, and winemetal finds the adapter with this escape, so
@@ -292,6 +339,16 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 		status = STATUS_SUCCESS;
 		break;
 	}
+	case RUXNWDDM_ESCAPE_KOSM_INFO:
+	case RUXNWDDM_ESCAPE_KOSM_OPEN:
+	case RUXNWDDM_ESCAPE_KOSM_REGION:
+	case RUXNWDDM_ESCAPE_KOSM_REGION_FREE:
+	case RUXNWDDM_ESCAPE_KOSM_WAIT:
+	case RUXNWDDM_ESCAPE_KOSM_EVENT_BIND:
+	case RUXNWDDM_ESCAPE_KOSM_CLOSE:
+	case RUXNWDDM_ESCAPE_KOSM_DOORBELL:
+		status = kosm_escape(a, args->hDevice, header, size);
+		break;
 	default:
 		return STATUS_INVALID_PARAMETER;
 	}

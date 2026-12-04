@@ -10,10 +10,15 @@
 //! Lines of run.sh that are only for debugging (the `-trace` options) are left out.
 //!
 //! A Linux machine (`kind` `linux`) gets three things more: QEMU's user-mode network with a
-//! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; and the
-//! scale its desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`). A
-//! Windows machine's line is run.sh's, as before.
+//! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; and the scale its
+//! desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`). A Windows machine's
+//! line is run.sh's, plus the relative mouse that both kinds have beside the tablet, for games
+//! (`RELATIVE_MOUSE`). Both get a sound card (`SOUND_CARD`) and the clipboard's port last.
+//! A Linux machine whose `machine.json` asks for it runs its processors in x86's memory
+//! ordering (`Launch::tso`), and is told so (`TSO_FILE`). One whose `machine.json` names its way to
+//! the GPU is told that last (`guest_graphics::FILE`).
 
+use crate::guest_graphics::{FILE as GUEST_GRAPHICS_FILE, VALUES as GUEST_GRAPHICS};
 use guesthouse_basics::text::qemu_value;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +27,8 @@ pub const DEFAULT_MODES: [&str; 4] = ["640x480@60", "1024x768@60", "1280x800@60"
 
 /// The `kind` in `machine.json` that gets a network and a scale.
 pub const LINUX: &str = "linux";
+/// The `kind` of a machine the app made for Windows.
+pub const WINDOWS: &str = "windows";
 
 /// A Linux machine's network card, on QEMU's user-mode network. With no option ROM: the
 /// firmware has no use for booting from the network, and QEMU then needs no `efi-virtio.rom`
@@ -37,6 +44,41 @@ pub const SCALE_FILE: &str = "opt/com.ruxn.guesthouse/scale";
 /// The firmware file a Linux guest reads its keyboard's layout from, as XKB names it: the layout,
 /// and the variant after a space (`de`, `ch fr`). Only when the Mac's is known.
 pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
+
+/// The clipboard's port: a serial port of virtio's with this name, which the Mac has as a socket
+/// in the run folder (`clipboard`). A Linux guest has it as `/dev/virtio-ports/NAME`, a Windows
+/// guest with virtio-win's serial driver (`vioser`) as `\\.\Global\NAME`.
+pub const PORTS_DEVICE: &str = "virtio-serial-pci,id=ports";
+pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
+
+/// The firmware file a Linux guest learns from that its processors run in x86's memory ordering:
+/// `1`, there only when they do. Only then may the guest turn off the ordering FEX makes for x86
+/// programs.
+pub const TSO_FILE: &str = "opt/com.ruxn.guesthouse/tso";
+
+/// QEMU's accelerator, and the same with every processor in the Mac's TSO mode, x86's ordering of
+/// loads and stores (qemu/mac/patches/0013-hvf-tso.patch).
+pub const ACCEL: &str = "hvf";
+pub const ACCEL_TSO: &str = "hvf,tso=on";
+
+/// A machine's second pointer, for games (Linux and Windows both have a stock driver for it): a game that holds the pointer reads how far it
+/// moved, which the tablet cannot say. The window sends it motion while it has taken the pointer
+/// (`input`), and the tablet has the pointer the rest of the time.
+pub const RELATIVE_MOUSE: &str = "usb-mouse";
+
+/// Whether a machine of this `kind` gets the clipboard's port: the guests there is a helper for.
+/// A label of the person's own is a machine the app knows nothing of, and gets nothing.
+pub fn has_clipboard_port(kind: &str) -> bool {
+    kind == LINUX || kind == WINDOWS
+}
+
+/// A machine's sound card and what is plugged into it, as the Linux host gives a machine:
+/// Intel's HD Audio with a line out and no input, so nothing ever asks for the Mac's microphone.
+pub const SOUND_CARD: &str = "ich9-intel-hda";
+pub const SOUND_OUTPUT: &str = "hda-output";
+
+/// QEMU's sound through the Mac's own, for a QEMU built with it (`qemu/mac/build.sh`).
+pub const SOUND_BACKEND: &str = "coreaudio";
 
 /// The system's serial number in the firmware's tables while a Linux machine has its answers: what
 /// cloud-init reads as "the seed is NoCloud's".
@@ -102,6 +144,21 @@ pub struct Launch {
     /// The Mac's keyboard layout for a Linux guest, as XKB names it (`KEYBOARD_FILE`), when it is
     /// known: set when the machine starts. Not passed to other guests.
     pub keyboard: Option<String>,
+    /// Whether the QEMU that runs a machine can play on the Mac (`SOUND_BACKEND`), which
+    /// the agent asks it when the machine starts. The guest has its sound card either way; with
+    /// a QEMU that cannot play, what it plays goes nowhere.
+    pub sound: bool,
+    /// The person's switch for the machine's sound (`sound` in `machine.json`, on unless turned
+    /// off, as on the Linux host). Off, the card is still there and plays into nothing, as with a
+    /// QEMU that cannot play.
+    pub sound_on: bool,
+    /// Whether a Linux machine's processors run in x86's memory ordering (`ACCEL_TSO`), from
+    /// `machine.json`'s `tso`; the agent turns it off again when its QEMU does not know the option.
+    /// Not passed to other guests.
+    pub tso: bool,
+    /// A Linux machine's way to the GPU, `pvg` or `kosm` (`guest_graphics::VALUES`), from
+    /// `machine.json` or the app's start. None tells the guest nothing. Not passed to other guests.
+    pub guest_graphics: Option<String>,
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
@@ -128,6 +185,8 @@ pub struct Launch {
     /// it cannot be the app's input socket: viewing from another device would lock the app's
     /// own window out of the keyboard, or the other way round.
     pub remote_socket: PathBuf,
+    /// The clipboard's port of a Linux or Windows machine, as a socket the app's window connects to.
+    pub clipboard_socket: PathBuf,
     /// Guarded path: where QEMU's `pvg-fwd` finds the graphics process, and the socket that
     /// process is controlled and asked its `status` through.
     pub host_socket: PathBuf,
@@ -145,11 +204,17 @@ impl Launch {
     /// Why this cannot be started as it stands, if it cannot.
     pub fn problem(&self) -> Option<String> {
         let mut sockets = vec![&self.control_socket, &self.input_socket, &self.remote_socket];
+        if has_clipboard_port(&self.kind) {
+            sockets.push(&self.clipboard_socket);
+        }
         if self.graphics == Graphics::Guarded {
             sockets.extend([&self.host_socket, &self.host_control]);
         }
         let sockets: Vec<&Path> = sockets.into_iter().map(PathBuf::as_path).collect();
         if let Some(problem) = socket_problem(&sockets) {
+            return Some(problem);
+        }
+        if let Some(problem) = self.guest_graphics.as_deref().and_then(crate::guest_graphics::problem) {
             return Some(problem);
         }
         for (what, file) in [
@@ -179,7 +244,11 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         add(&["-M", "virt,memory-backend=ram"]);
         add(&["-object", &format!("memory-backend-shm,id=ram,size={}M", launch.memory_mb)]);
     }
-    add(&["-M", "virt", "-accel", "hvf", "-cpu", "host"]);
+    // Only a Linux machine has its scale as a file for the guest to read, and its processors in
+    // x86's ordering when it asks.
+    let linux = launch.kind == LINUX;
+    let tso = linux && launch.tso;
+    add(&["-M", "virt", "-accel", if tso { ACCEL_TSO } else { ACCEL }, "-cpu", "host"]);
     add(&["-m", &launch.memory_mb.to_string()]);
     add(&["-smp", &launch.cores.to_string()]);
     add(&["-drive", &format!("if=pflash,format=raw,readonly=on,file={}", value(&launch.firmware_code))]);
@@ -188,13 +257,11 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     add(&["-qmp", &format!("unix:{},server,nowait", value(&launch.control_socket))]);
     // QEMU takes all after `file:` as the path, commas too.
     add(&["-serial", &format!("file:{}", path(&launch.run_dir.join("serial.log")))]);
-    // Only a Linux machine has a network, and its scale as a file for the guest to read.
+    // Every guest gets QEMU's user-mode NAT on virtio-net-pci (host loopback blocked).
+    // Linux has an inbox virtio-net driver; Windows installs WHQL-signed NetKVM at first logon,
+    // which also keeps Windows 11 OOBE offline so unattended local-account setup stays fast.
     let linux = launch.kind == LINUX;
-    if linux {
-        add(&["-netdev", NETWORK, "-device", NETWORK_DEVICE]);
-    } else {
-        add(&["-nic", "none"]);
-    }
+    add(&["-netdev", NETWORK, "-device", NETWORK_DEVICE]);
     // Windows keeps the clock in local time, Linux in UTC.
     add(&["-rtc", if linux { "base=utc" } else { "base=localtime" }]);
     if linux {
@@ -202,8 +269,21 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         if let Some(keyboard) = &launch.keyboard {
             add(&["-fw_cfg", &format!("name={KEYBOARD_FILE},string={}", qemu_value(keyboard))]);
         }
+        if tso {
+            add(&["-fw_cfg", &format!("name={TSO_FILE},string=1")]);
+        }
+        // Only a value the guest takes: `problem` refuses the start for any other.
+        if let Some(way) = launch.guest_graphics.as_deref().filter(|way| GUEST_GRAPHICS.contains(way)) {
+            add(&["-fw_cfg", &format!("name={GUEST_GRAPHICS_FILE},string={way}")]);
+        }
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
+    add(&["-device", RELATIVE_MOUSE]);
+    // The card is there whether or not this QEMU can play, so a machine's devices do not
+    // change with the QEMU it is started by.
+    let (backend, id) = if launch.sound { (SOUND_BACKEND, "sound") } else { ("none", "silent") };
+    add(&["-audiodev", &format!("{backend},id={id}")]);
+    add(&["-device", SOUND_CARD, "-device", &format!("{SOUND_OUTPUT},audiodev={id}")]);
     add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap", value(&launch.disk))]);
     add(&["-device", "nvme,drive=hd,serial=win0,bootindex=1"]);
     // No ramfb: Windows draws into the PV device's own framebuffer.
@@ -257,7 +337,28 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         Graphics::Qemu => add(&["-device", &graphics_device(launch)]),
         Graphics::Guarded => add(&["-device", &forwarding_device(launch)]),
     }
+    // Last, so that every device a machine had before this keeps its place on the bus: Windows
+    // ties a device's drivers and settings to the slot it found it in.
+    if has_clipboard_port(&launch.kind) {
+        add(&["-device", PORTS_DEVICE]);
+        let socket = value(&launch.clipboard_socket);
+        add(&["-chardev", &format!("socket,id=clipboard,path={socket},server=on,wait=off")]);
+        add(&["-device", &format!("virtserialport,chardev=clipboard,name={CLIPBOARD_PORT}")]);
+    }
     args
+}
+
+/// Rewrites each `WxH@R` entry in `modes` to advertise `refresh_hz` (clamped to `1..=240`),
+/// preserving any string that does not contain `@`.
+pub fn modes_at_refresh(modes: &[String], refresh_hz: u16) -> Vec<String> {
+    let hz = crate::screen_size::clamp_refresh_hz(u32::from(refresh_hz));
+    modes
+        .iter()
+        .map(|mode| match mode.split_once('@') {
+            Some((size, _)) => format!("{size}@{hz}"),
+            None => mode.clone(),
+        })
+        .collect()
 }
 
 /// The arguments for `guesthouse-pvg-host`, in run.sh's order. No `--window`: the picture goes
@@ -300,392 +401,5 @@ fn graphics_device(launch: &Launch) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn launch() -> Launch {
-        Launch {
-            kind: "windows".into(),
-            scale: DEFAULT_SCALE,
-            keyboard: None,
-            cores: 4,
-            memory_mb: 6144,
-            disk: "/m/win/win.img".into(),
-            firmware_code: "/m/win/code.fd".into(),
-            firmware_vars: "/m/win/vars.fd".into(),
-            stick: None,
-            installer: None,
-            answer_disc: None,
-            installer_boot: None,
-            option_rom: Some("/m/win/pvgfb.rom".into()),
-            modes: vec!["1024x768@60".into()],
-            frame_name: "guesthouse.win".into(),
-            run_dir: "/s/Run/win".into(),
-            control_socket: "/s/Run/win/qmp.sock".into(),
-            input_socket: "/s/Run/win/input.sock".into(),
-            remote_socket: "/s/Run/win/remote.sock".into(),
-            graphics: Graphics::Qemu,
-            host_socket: "/s/Run/win/host.sock".into(),
-            host_control: "/s/Run/win/control.sock".into(),
-        }
-    }
-
-    fn guarded() -> Launch {
-        Launch { graphics: Graphics::Guarded, ..launch() }
-    }
-
-    /// What run.sh passes for `WIN_PVG=host WIN_RMHOST=guesthouse.win WIN_MODES=1024x768@60
-    /// WIN_ROM=/m/win/pvgfb.rom` with `-m 6144 -smp 4`: the same as the QEMU path from the
-    /// second `-M` to the input sockets, with the shared memory first and `pvg-fwd` last in
-    /// place of `apple-gfx-pci`, and the sockets made absolute.
-    fn expected_guarded_like_run_sh() -> Vec<String> {
-        let mut want: Vec<String> = expected_like_run_sh().iter().map(|a| a.to_string()).collect();
-        want.pop();
-        want.push("pvg-fwd,id=pvg,socket=/s/Run/win/host.sock,romfile=/m/win/pvgfb.rom".into());
-        let mut first: Vec<String> =
-            ["-M", "virt,memory-backend=ram", "-object", "memory-backend-shm,id=ram,size=6144M"]
-                .iter()
-                .map(|a| a.to_string())
-                .collect();
-        first.extend(want);
-        first
-    }
-
-    #[test]
-    fn the_guarded_qemu_line_matches_run_sh_argument_by_argument() {
-        let got = qemu_args(&guarded());
-        let want = expected_guarded_like_run_sh();
-        for (index, (got, want)) in got.iter().zip(&want).enumerate() {
-            assert_eq!(got, want, "argument {index}");
-        }
-        assert_eq!(got.len(), want.len());
-        // Nothing of QEMU's own device is left, and no frame export on QEMU.
-        assert!(!got.iter().any(|a| a.contains("apple-gfx") || a.contains("frame-export")));
-    }
-
-    #[test]
-    fn the_graphics_process_gets_its_sockets_frame_name_and_modes_as_run_sh_gives_them() {
-        let mut launch = guarded();
-        launch.modes = vec!["1024x768@60".into(), "640x480@60".into()];
-        assert_eq!(
-            host_args(&launch),
-            [
-                "--socket",
-                "/s/Run/win/host.sock",
-                "--control",
-                "/s/Run/win/control.sock",
-                "--frames",
-                "guesthouse.win",
-                "--modes",
-                "1024x768@60,640x480@60"
-            ]
-        );
-        assert!(!host_args(&launch).contains(&"--window".to_string()));
-    }
-
-    #[test]
-    fn without_an_option_rom_pvg_fwd_has_no_romfile_and_the_graphics_sockets_count_for_length() {
-        let mut plain = guarded();
-        plain.option_rom = None;
-        assert_eq!(qemu_args(&plain).last().unwrap(), "pvg-fwd,id=pvg,socket=/s/Run/win/host.sock");
-        let mut long = guarded();
-        long.host_control = PathBuf::from("/x".repeat(60));
-        assert!(long.problem().unwrap().contains("too long"));
-        // On the QEMU path that socket is not used, so its length does not matter.
-        long.graphics = Graphics::Qemu;
-        assert!(long.problem().unwrap().contains("is not there"));
-    }
-
-    /// What run.sh passes for `WIN_PVG=qemu WIN_RAMFB=no WIN_RMHOST=guesthouse.win
-    /// WIN_MODES=1024x768@60 WIN_ROM=/m/win/pvgfb.rom` with `-m 6144 -smp 4`, read off its lines
-    /// in order, with its relative names (qmp.sock, serial.log, rmhost-qmp.sock) made absolute
-    /// as above. The trace options it adds for debugging (`-trace 'apple_gfx*' -D trace.log`)
-    /// are left out on purpose.
-    fn expected_like_run_sh() -> Vec<&'static str> {
-        vec![
-            "-M",
-            "virt",
-            "-accel",
-            "hvf",
-            "-cpu",
-            "host",
-            "-m",
-            "6144",
-            "-smp",
-            "4",
-            "-drive",
-            "if=pflash,format=raw,readonly=on,file=/m/win/code.fd",
-            "-drive",
-            "if=pflash,format=raw,file=/m/win/vars.fd",
-            "-display",
-            "none",
-            "-qmp",
-            "unix:/s/Run/win/qmp.sock,server,nowait",
-            "-serial",
-            "file:/s/Run/win/serial.log",
-            "-nic",
-            "none",
-            "-rtc",
-            "base=localtime",
-            "-device",
-            "qemu-xhci,id=xhci",
-            "-device",
-            "usb-kbd",
-            "-device",
-            "usb-tablet",
-            "-drive",
-            "if=none,id=hd,format=raw,file=/m/win/win.img,discard=unmap",
-            "-device",
-            "nvme,drive=hd,serial=win0,bootindex=1",
-            "-qmp",
-            "unix:/s/Run/win/input.sock,server,nowait",
-            "-qmp",
-            "unix:/s/Run/win/remote.sock,server,nowait",
-            "-device",
-            r#"{"driver":"apple-gfx-pci","id":"pvg","display-modes":["1024x768@60"],"romfile":"/m/win/pvgfb.rom","frame-export":"guesthouse.win"}"#,
-        ]
-    }
-
-    #[test]
-    fn matches_run_sh_argument_by_argument() {
-        let got = qemu_args(&launch());
-        let want = expected_like_run_sh();
-        for (index, (got, want)) in got.iter().zip(&want).enumerate() {
-            assert_eq!(got, want, "argument {index}");
-        }
-        assert_eq!(got.len(), want.len());
-    }
-
-    /// A Linux machine's line is the Windows one with the user-mode network and its card in
-    /// place of `-nic none`, the clock in UTC and the scale file after `-rtc`, on either path;
-    /// nothing else moves.
-    #[test]
-    fn a_linux_machine_gets_a_network_and_its_scale_and_nothing_else_changes() {
-        for (graphics, windows) in
-            [(Graphics::Qemu, qemu_args(&launch())), (Graphics::Guarded, qemu_args(&guarded()))]
-        {
-            let linux = Launch { graphics, kind: LINUX.into(), scale: 1, ..launch() };
-            let got = qemu_args(&linux);
-            let mut want = windows.clone();
-            let nic = want.iter().position(|arg| arg == "-nic").unwrap();
-            assert_eq!(want[nic + 1], "none");
-            assert_eq!(want[nic + 2], "-rtc");
-            let network =
-                ["-netdev", "user,id=net,host-loopback=off", "-device", "virtio-net-pci,netdev=net,romfile="];
-            want.splice(nic..nic + 2, network.map(String::from));
-            let rtc = want.iter().position(|arg| arg == "-rtc").unwrap();
-            assert_eq!(want[rtc + 1], "base=localtime");
-            want[rtc + 1] = "base=utc".into();
-            let scale = ["-fw_cfg", "name=opt/com.ruxn.guesthouse/scale,string=1"];
-            want.splice(rtc + 2..rtc + 2, scale.map(String::from));
-            for (index, (got, want)) in got.iter().zip(&want).enumerate() {
-                assert_eq!(got, want, "argument {index}");
-            }
-            assert_eq!(got.len(), want.len());
-        }
-    }
-
-    #[test]
-    fn a_linux_machine_is_told_the_mac_s_keyboard_after_its_scale_and_other_kinds_are_not() {
-        let linux = Launch { kind: LINUX.into(), keyboard: Some("ch fr".into()), ..guarded() };
-        let args = qemu_args(&linux);
-        let scale = args.iter().position(|arg| arg.contains("guesthouse/scale")).unwrap();
-        assert_eq!(args[scale + 1], "-fw_cfg");
-        assert_eq!(args[scale + 2], "name=opt/com.ruxn.guesthouse/keyboard,string=ch fr");
-        let windows = Launch { keyboard: Some("de".into()), ..guarded() };
-        assert!(!qemu_args(&windows).iter().any(|arg| arg.contains("keyboard")));
-    }
-
-    #[test]
-    fn a_sharp_linux_machine_is_told_2_and_other_kinds_are_told_nothing() {
-        let linux = Launch { kind: LINUX.into(), ..guarded() };
-        assert!(qemu_args(&linux).contains(&"name=opt/com.ruxn.guesthouse/scale,string=2".to_string()));
-        for kind in ["windows", "Linux", "other"] {
-            let other = Launch { kind: kind.into(), scale: 1, ..guarded() };
-            let args = qemu_args(&other);
-            assert!(!args.iter().any(|arg| arg == "-fw_cfg"), "{kind}");
-            assert!(args.windows(2).any(|pair| pair == ["-nic", "none"]), "{kind}");
-        }
-    }
-
-    #[test]
-    fn a_stick_comes_after_the_disk_and_before_the_input_socket() {
-        let mut with_stick = launch();
-        with_stick.stick = Some("/m/win/stick.img".into());
-        let got = qemu_args(&with_stick);
-        let mut want = expected_like_run_sh();
-        let at = want.iter().position(|arg| arg.starts_with("unix:/s/Run/win/input")).unwrap() - 1;
-        want.splice(
-            at..at,
-            [
-                "-drive",
-                "if=none,id=stick,format=raw,file=/m/win/stick.img",
-                "-device",
-                "usb-storage,drive=stick,removable=on",
-            ],
-        );
-        assert_eq!(got, want);
-    }
-
-    /// Every path in one of QEMU's `key=value,...` options has its commas doubled, so that a
-    /// file's name stays one value. The serial file's path is QEMU's as written.
-    #[test]
-    fn a_comma_in_a_path_stays_part_of_the_path() {
-        let folder = PathBuf::from("/m/a,b");
-        let at = |name: &str| folder.join(name);
-        let mut launch = Launch {
-            kind: LINUX.into(),
-            keyboard: Some("ch,fr".into()),
-            disk: at("win.img"),
-            firmware_code: at("code.fd"),
-            firmware_vars: at("vars.fd"),
-            stick: Some(at("stick.img")),
-            installer: Some(at("Windows 11, ARM.iso")),
-            answer_disc: Some(at("answers.iso")),
-            option_rom: Some(at("pvgfb.rom")),
-            run_dir: at("run"),
-            control_socket: at("qmp.sock"),
-            input_socket: at("input.sock"),
-            remote_socket: at("remote.sock"),
-            host_socket: at("host.sock"),
-            ..guarded()
-        };
-        let args = qemu_args(&launch);
-        let doubled = "/m/a,,b";
-        for (option, start) in [
-            ("-drive", "if=pflash,format=raw,readonly=on,file="),
-            ("-drive", "if=pflash,format=raw,file="),
-            ("-drive", "if=none,id=hd,format=raw,file="),
-            ("-drive", "if=none,id=answers,format=raw,media=cdrom,readonly=on,file="),
-            ("-drive", "if=none,id=stick,format=raw,file="),
-            ("-qmp", "unix:"),
-            ("-device", "pvg-fwd,id=pvg,socket="),
-        ] {
-            let found = args.windows(2).filter(|pair| pair[0] == option && pair[1].starts_with(start));
-            for pair in found {
-                assert!(pair[1].starts_with(&format!("{start}{doubled}/")), "{pair:?}");
-            }
-        }
-        let cd = "if=none,id=cd,format=raw,media=cdrom,readonly=on,file=/m/a,,b/Windows 11,, ARM.iso";
-        assert!(args.iter().any(|arg| arg == cd), "{args:?}");
-        assert!(args.iter().any(|arg| arg.ends_with(",romfile=/m/a,,b/pvgfb.rom")), "{args:?}");
-        assert!(
-            args.iter().any(|arg| arg == "name=opt/com.ruxn.guesthouse/keyboard,string=ch,,fr"),
-            "{args:?}"
-        );
-        assert!(args.iter().any(|arg| arg == "file:/m/a,b/run/serial.log"), "{args:?}");
-        // With QEMU's own device the ROM goes in JSON, which takes a comma as it is.
-        launch.graphics = Graphics::Qemu;
-        let device = qemu_args(&launch).last().cloned().unwrap_or_default();
-        assert!(device.contains(r#""romfile":"/m/a,b/pvgfb.rom""#), "{device}");
-    }
-
-    /// run.sh's WIN_ISO then WIN_STICK, after the disk: the installer boots first, and the answers
-    /// are a disc of their own.
-    #[test]
-    fn an_installer_and_its_answers_come_after_the_disk_and_before_the_stick() {
-        let mut installing = launch();
-        installing.installer = Some("/m/win/Win11.iso".into());
-        installing.answer_disc = Some("/m/win/answers.iso".into());
-        installing.stick = Some("/m/win/stick.img".into());
-        let got = qemu_args(&installing);
-        let mut want: Vec<String> = expected_like_run_sh().iter().map(|a| a.to_string()).collect();
-        let at = want.iter().position(|arg| arg.starts_with("unix:/s/Run/win/input")).unwrap() - 1;
-        let extra = [
-            "-drive",
-            "if=none,id=cd,format=raw,media=cdrom,readonly=on,file=/m/win/Win11.iso",
-            "-device",
-            "usb-storage,drive=cd,bootindex=0",
-            "-drive",
-            "if=none,id=cd-sata,format=raw,media=cdrom,readonly=on,file=/m/win/Win11.iso",
-            "-device",
-            "ich9-ahci,id=sata",
-            "-device",
-            "ide-cd,drive=cd-sata,bus=sata.0",
-            "-drive",
-            "if=none,id=answers,format=raw,media=cdrom,readonly=on,file=/m/win/answers.iso",
-            "-device",
-            "usb-storage,drive=answers",
-            "-drive",
-            "if=none,id=stick,format=raw,file=/m/win/stick.img",
-            "-device",
-            "usb-storage,drive=stick,removable=on",
-        ];
-        want.splice(at..at, extra.iter().map(|a| a.to_string()));
-        assert_eq!(got, want);
-    }
-
-    /// Ubuntu's installer: its disc and answers as Windows', then its kernel, initrd and kernel
-    /// line for the firmware, and nothing else changed.
-    #[test]
-    fn an_installer_kernel_comes_right_after_the_installer_disc() {
-        let mut installing = launch();
-        installing.kind = LINUX.into();
-        installing.installer = Some("/m/u/ubuntu.iso".into());
-        installing.answer_disc = Some("/m/u/answers.iso".into());
-        installing.installer_boot = Some(InstallerBoot {
-            kernel: "/m/u/installer-boot/casper/vmlinuz".into(),
-            initrd: "/m/u/installer-boot/casper/initrd".into(),
-            command_line: "autoinstall ds=nocloud ---".into(),
-        });
-        let got = qemu_args(&installing);
-        let mut without = installing.clone();
-        without.installer_boot = None;
-        let mut want = qemu_args(&without);
-        // The answers tell cloud-init by the firmware that they are its seed.
-        let answers = want.iter().position(|arg| arg == "usb-storage,drive=answers").unwrap();
-        assert_eq!(want[answers + 1..answers + 3], ["-smbios", NOCLOUD_SMBIOS]);
-        let at = want.iter().position(|arg| arg == "usb-storage,drive=cd,bootindex=0").unwrap() + 1;
-        let extra = [
-            "-kernel",
-            "/m/u/installer-boot/casper/vmlinuz",
-            "-initrd",
-            "/m/u/installer-boot/casper/initrd",
-            "-append",
-            "autoinstall ds=nocloud ---",
-        ];
-        want.splice(at..at, extra.iter().map(|a| a.to_string()));
-        assert_eq!(got, want);
-        assert!(!qemu_args(&launch()).contains(&"-kernel".to_string()));
-        // Ubuntu's installer reads its disc fast enough over USB: no second copy on SATA.
-        assert!(!got.iter().any(|arg| arg.contains("cd-sata")));
-        // Neither without the answers nor for Windows.
-        let mut after = installing.clone();
-        after.answer_disc = None;
-        assert!(!qemu_args(&after).contains(&"-smbios".to_string()));
-    }
-
-    #[test]
-    fn no_option_rom_leaves_romfile_out_and_several_modes_are_listed_in_order() {
-        let mut plain = launch();
-        plain.option_rom = None;
-        plain.modes = DEFAULT_MODES.iter().map(|mode| mode.to_string()).collect();
-        let device = qemu_args(&plain).pop().unwrap();
-        assert_eq!(
-            device,
-            r#"{"driver":"apple-gfx-pci","id":"pvg","display-modes":["640x480@60","1024x768@60","1280x800@60","1920x1080@60"],"frame-export":"guesthouse.win"}"#
-        );
-        let parsed: serde_json::Value = serde_json::from_str(&device).unwrap();
-        assert_eq!(parsed["display-modes"].as_array().unwrap().len(), 4);
-    }
-
-    #[test]
-    fn paths_with_quotes_or_spaces_stay_valid_json_and_one_argument() {
-        let mut odd = launch();
-        odd.option_rom = Some("/m/my \"rom\".rom".into());
-        odd.disk = "/m/My Disk.img".into();
-        let args = qemu_args(&odd);
-        let device: serde_json::Value = serde_json::from_str(args.last().unwrap()).unwrap();
-        assert_eq!(device["romfile"], "/m/my \"rom\".rom");
-        assert!(args.contains(&"if=none,id=hd,format=raw,file=/m/My Disk.img,discard=unmap".to_string()));
-    }
-
-    #[test]
-    fn long_socket_paths_and_missing_files_are_reported_before_starting() {
-        let mut long = launch();
-        long.input_socket = PathBuf::from("/x".repeat(60));
-        assert!(long.problem().unwrap().contains("too long"));
-        // The files in the fixture do not exist.
-        assert!(launch().problem().unwrap().contains("is not there"));
-    }
-}
+#[path = "launch/tests.rs"]
+mod tests;

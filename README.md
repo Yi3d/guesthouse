@@ -38,7 +38,7 @@ Guesthouse teaches KVM, and Windows 11's Virtual Machine Platform, to speak Hype
 | **Windows hosts** · Windows 11 Home or Pro, no Hyper-V needed | **The app** · give it an ISO, and it installs the guest with its GPU |
 
 > [!NOTE]
-> **Early days.** Linux 0.13.3 is out, and Windows hosts are a preview. NVIDIA works best, AMD is newer, Intel Arc is an experiment, and macOS and Android guests are previews ([macOS](docs/macos.md), [Android](docs/android.md)). A host for Macs with Apple silicon is in development, and isn't released ([the Mac host](docs/mac-host.md)). [The site](https://guesthouse.ruxn.com/#cards) lists every card it has run on.
+> **Early days.** Linux 0.15.0 is out, and Windows hosts are a preview. NVIDIA works best, AMD is newer, Intel Arc is an experiment, and macOS and Android guests are previews ([macOS](docs/macos.md), [Android](docs/android.md)). A host for Macs with Apple silicon is in development, and isn't released ([the Mac host](docs/mac-host.md)). [The site](https://guesthouse.ruxn.com/#cards) lists every card it has run on.
 
 ## Install
 
@@ -69,7 +69,7 @@ On Linux hosts, from 0.8.0.
 - **See how the card is shared.** The library shows each running machine's part of the card.
 - **Android, a preview.** From 0.9.0, an Android machine runs on the host's card, with Play services through microG if you want them and apps built only for ARM phones. [Android](docs/android.md).
 - **App windows, a preview.** Show the programs of a Windows machine as windows of their own on a Wayland desktop. Off unless you switch it on for a machine. [App windows](docs/app-windows.md).
-- **Remote view, a preview.** See and use a Windows machine from another device on your network with remoteman's viewer, after you accept it here, on the Linux host and, from the service and a command line for now, on the Windows host. Off unless you switch it on for a machine. [Remote view](docs/remote-view.md).
+- **Remote view, a preview.** See and use a Windows machine from another device on your network with remoteman's viewer, after you accept it here, on the Linux host and, from the service and a command line for now, on the Windows host. On the Linux host it works on NVIDIA guests for now. Off unless you switch it on for a machine. [Remote view](docs/remote-view.md).
 - **No window needed.** Everything above is in `guesthouse-vm` too. [The commands](docs/headless.md).
 
 ## Is it safe?

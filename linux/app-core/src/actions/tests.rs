@@ -156,7 +156,7 @@ fn a_start_puts_the_guest_folders_rights_right_first() {
     let scratch = Scratch::new();
     let mut context = plain_task_context(&scratch);
     scratch.write("program/guest/display.ps1", "what the session sees");
-    scratch.write("program/guest/guest-rights.ps1", "$account = '@USER@'\nkeep the folder");
+    scratch.write("program/guest/guest-rights.ps1", "keep the folder");
     scratch.write("program/guest/logon-secret.ps1", "move the password");
     let agent = Arc::new(ScriptedAgent::answering(&[
         "C:\\gpupv: SYSTEM and administrators only\r\n",
@@ -172,7 +172,6 @@ fn a_start_puts_the_guest_folders_rights_right_first() {
     ]));
     context.agent = agent.clone();
     let vm = machine(&context);
-    let account = vm.account().to_owned();
     crate::agent::make_token(&context, &vm).unwrap();
     fs::create_dir_all(context.run_folder(None)).unwrap();
     with_vm_running(&context);
@@ -181,7 +180,7 @@ fn a_start_puts_the_guest_folders_rights_right_first() {
     boot(&mut task).unwrap();
     assert_eq!(task.error, "");
     let asked = agent.requests.lock().unwrap();
-    assert_eq!(asked[0].2, format!("move the password\n$account = '{account}'\nkeep the folder"));
+    assert_eq!(asked[0].2, "move the password\nkeep the folder", "it names no account");
     assert!(asked[2].2.contains("Win32_VideoController"), "{}", asked[2].2);
     let session = &asked[5].2;
     assert!(session.contains("New-ScheduledTaskPrincipal"), "{session}");
@@ -523,7 +522,7 @@ fn a_reboot_is_seen_from_the_serial_log() {
     assert!(rebooted(&context, None));
 }
 
-fn with_driver_files(scratch: &Scratch, context: &Context) {
+pub(crate) fn with_driver_files(scratch: &Scratch, context: &Context) {
     use crate::settings::{driver_folder, write_setup};
     fs::create_dir_all(driver_folder(context)).unwrap();
     let inf = crate::setup::guest_files::stand_in::FILES_INF;
@@ -533,7 +532,7 @@ fn with_driver_files(scratch: &Scratch, context: &Context) {
     scratch.write("program/guest/nv-files.ps1", "copies files");
 }
 
-fn placing_task<'a>(context: &'a Context, host: &'a RecordingHost) -> Task<'a> {
+pub(crate) fn placing_task<'a>(context: &'a Context, host: &'a RecordingHost) -> Task<'a> {
     let vm = machine(context);
     crate::agent::make_token(context, &vm).unwrap();
     Task::new(context, host, "start", vm)
@@ -606,7 +605,7 @@ fn a_file_that_fails_is_said_and_the_start_goes_on() {
 }
 
 /// The list a request sent the guest.
-fn sent_list(script: &str) -> String {
+pub(crate) fn sent_list(script: &str) -> String {
     let data = script.split("FromBase64String('").nth(1).unwrap().split('\'').next().unwrap();
     String::from_utf8(crate::text::base64_decode(data).unwrap()).unwrap()
 }

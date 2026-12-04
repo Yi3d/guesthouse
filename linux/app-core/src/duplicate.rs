@@ -111,6 +111,9 @@ pub fn staging_root(context: &Context) -> PathBuf {
 
 /// Says why this machine can't be copied now.
 fn refusal(context: &Context, source: &Machine) -> Option<Failure> {
+    if let Err(failure) = source.needs_disk_image("be copied") {
+        return Some(failure);
+    }
     if status(context, source).state != State::Off {
         return Some(Failure::new(SHUT_DOWN_FIRST));
     }
@@ -178,6 +181,12 @@ fn copy_of(context: &Context, source: &Machine, name: &str, throwaway: bool) -> 
         inside if Path::new(inside).starts_with(&from) => rerooted(inside, &from, &to),
         _ => to.join(FIRMWARE_FILE).to_string_lossy().into_owned(),
     };
+    let extra_disks = source
+        .extra_disks
+        .iter()
+        .filter(|disk| Path::new(&disk.path).starts_with(&from))
+        .map(|disk| crate::machine::ExtraDisk { path: rerooted(&disk.path, &from, &to) })
+        .collect();
     Machine {
         id,
         name: name.trim().to_owned(),
@@ -189,6 +198,7 @@ fn copy_of(context: &Context, source: &Machine, name: &str, throwaway: bool) -> 
         android_data: rerooted(&source.android_data, &from, &to),
         mac: unused_mac(context),
         drives: Vec::new(),
+        extra_disks,
         start_with_pc: false,
         throwaway: source.throwaway || throwaway,
         ..source.clone()

@@ -123,7 +123,15 @@ static void APIENTRY create_rtv(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREAT
 		break;
 	case D3D10DDIRESOURCE_TEXTURE2D:
 	case D3D10DDIRESOURCE_TEXTURECUBE:
-		if (is_array(r, args->Tex2D.FirstArraySlice, args->Tex2D.ArraySize)) {
+		if (r->samples > 1) {
+			if (is_array(r, args->Tex2D.FirstArraySlice, args->Tex2D.ArraySize)) {
+				d->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
+				d->Texture2DMSArray.FirstArraySlice = args->Tex2D.FirstArraySlice;
+				d->Texture2DMSArray.ArraySize = args->Tex2D.ArraySize;
+			} else {
+				d->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+			}
+		} else if (is_array(r, args->Tex2D.FirstArraySlice, args->Tex2D.ArraySize)) {
 			d->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
 			d->Texture2DArray.MipSlice = args->Tex2D.MipSlice;
 			d->Texture2DArray.FirstArraySlice = args->Tex2D.FirstArraySlice;
@@ -162,7 +170,15 @@ static void APIENTRY create_dsv(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREATEDEPT
 	umd_zero(v, sizeof(*v));
 	d->Format = args->Format;
 	d->Flags = args->Flags;	// read-only depth and stencil: the API's bits
-	if (is_array(r, args->Tex2D.FirstArraySlice, args->Tex2D.ArraySize)) {
+	if (r->samples > 1) {
+		if (is_array(r, args->Tex2D.FirstArraySlice, args->Tex2D.ArraySize)) {
+			d->ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY;
+			d->Texture2DMSArray.FirstArraySlice = args->Tex2D.FirstArraySlice;
+			d->Texture2DMSArray.ArraySize = args->Tex2D.ArraySize;
+		} else {
+			d->ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+		}
+	} else if (is_array(r, args->Tex2D.FirstArraySlice, args->Tex2D.ArraySize)) {
 		d->ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
 		d->Texture2DArray.MipSlice = args->Tex2D.MipSlice;
 		d->Texture2DArray.FirstArraySlice = args->Tex2D.FirstArraySlice;
@@ -204,7 +220,15 @@ static void APIENTRY create_srv(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREAT
 		d->Texture1DArray.ArraySize = args->Tex1D.ArraySize;
 		break;
 	case D3D10DDIRESOURCE_TEXTURE2D:
-		if (is_array(r, args->Tex2D.FirstArraySlice, args->Tex2D.ArraySize)) {
+		if (r->samples > 1) {
+			if (is_array(r, args->Tex2D.FirstArraySlice, args->Tex2D.ArraySize)) {
+				d->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY;
+				d->Texture2DMSArray.FirstArraySlice = args->Tex2D.FirstArraySlice;
+				d->Texture2DMSArray.ArraySize = args->Tex2D.ArraySize;
+			} else {
+				d->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+			}
+		} else if (is_array(r, args->Tex2D.FirstArraySlice, args->Tex2D.ArraySize)) {
 			d->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
 			d->Texture2DArray.MostDetailedMip = args->Tex2D.MostDetailedMip;
 			d->Texture2DArray.MipLevels = args->Tex2D.MipLevels;
@@ -222,9 +246,17 @@ static void APIENTRY create_srv(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREAT
 		d->Texture3D.MipLevels = args->Tex3D.MipLevels;
 		break;
 	case D3D10DDIRESOURCE_TEXTURECUBE:
-		d->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-		d->TextureCube.MostDetailedMip = args->TexCube.MostDetailedMip;
-		d->TextureCube.MipLevels = args->TexCube.MipLevels;
+		if (r->array_size > 6 || args->TexCube.NumCubes > 1 || args->TexCube.First2DArrayFace > 0) {
+			d->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+			d->TextureCubeArray.MostDetailedMip = args->TexCube.MostDetailedMip;
+			d->TextureCubeArray.MipLevels = args->TexCube.MipLevels;
+			d->TextureCubeArray.First2DArrayFace = args->TexCube.First2DArrayFace;
+			d->TextureCubeArray.NumCubes = args->TexCube.NumCubes;
+		} else {
+			d->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+			d->TextureCube.MostDetailedMip = args->TexCube.MostDetailedMip;
+			d->TextureCube.MipLevels = args->TexCube.MipLevels;
+		}
 		break;
 	}
 	make(umd_device(h), v, r, UMD_VIEW_SHADER_RESOURCE, "CreateShaderResourceView failed");
@@ -277,17 +309,16 @@ static void APIENTRY set_render_targets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
 {
 	UMD_DEVICE *dev = umd_device(h);
 	ID3D11RenderTargetView *views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+	ID3D11UnorderedAccessView *uav_views[D3D11_PS_CS_UAV_REGISTER_COUNT];
 	UINT i;
 
 	UNREFERENCED_PARAMETER(clear_slots);
-	UNREFERENCED_PARAMETER(uavs);
-	UNREFERENCED_PARAMETER(counts);
-	UNREFERENCED_PARAMETER(uav_start);
-	UNREFERENCED_PARAMETER(uav_count);
 	UNREFERENCED_PARAMETER(range_start);
 	UNREFERENCED_PARAMETER(range_size);
 	if (count > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)
 		count = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+	if (uav_count > D3D11_PS_CS_UAV_REGISTER_COUNT)
+		uav_count = D3D11_PS_CS_UAV_REGISTER_COUNT;
 	umd_lock(dev);
 	for (i = 0; i < count; i++)
 		dev->bound_rtvs[i] = view_of(rtvs[i].pDrvPrivate);
@@ -295,8 +326,16 @@ static void APIENTRY set_render_targets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
 	dev->bound_dsv = view_of(dsv.pDrvPrivate);
 	for (i = 0; i < count; i++)
 		views[i] = (ID3D11RenderTargetView *)inner_of(rtvs[i].pDrvPrivate);
-	ID3D11DeviceContext1_OMSetRenderTargets(dev->context_inner, count, views,
-						(ID3D11DepthStencilView *)inner_of(dsv.pDrvPrivate));
+	if (uav_count && uavs) {
+		for (i = 0; i < uav_count; i++)
+			uav_views[i] = (ID3D11UnorderedAccessView *)inner_of(uavs[i].pDrvPrivate);
+		ID3D11DeviceContext1_OMSetRenderTargetsAndUnorderedAccessViews(
+			dev->context_inner, count, views, (ID3D11DepthStencilView *)inner_of(dsv.pDrvPrivate),
+			uav_start, uav_count, uav_views, counts);
+	} else {
+		ID3D11DeviceContext1_OMSetRenderTargets(dev->context_inner, count, views,
+							(ID3D11DepthStencilView *)inner_of(dsv.pDrvPrivate));
+	}
 	umd_unlock(dev);
 }
 

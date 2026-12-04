@@ -50,6 +50,13 @@ pub enum Op {
         /// The scale a Linux guest is started with: 2 for Sharp, 1 for Standard. Left out, 2.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scale: Option<u32>,
+        /// The host screen's maximum refresh rate in Hz (1..=240). Left out, machine's default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_hz: Option<u16>,
+        /// A Linux machine's way to the GPU for this start, `pvg` or `kosm`, as the app shows it.
+        /// Left out, what its `machine.json` says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest_graphics: Option<String>,
     },
     /// Asks the guest to power off.
     Shutdown { machine: String },
@@ -78,10 +85,19 @@ pub enum Op {
         /// Ubuntu's desktop: `gnome`, `plasma` or `weston`; left out, weston.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         desktop: Option<String>,
+        /// Custom guest account name; left out, derived from the Mac user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         /// The password of the guest's account, made by the app and kept in the Mac's Keychain.
         /// The agent holds it in memory and writes it to the answer files only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<Secret>,
+        /// Enable Remote Desktop (Windows) during setup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_desktop: Option<bool>,
+        /// Enable OpenSSH Server during setup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh: Option<bool>,
     },
     /// What the person chose at a failure: `try_again`, `choose_installer` (with `path`) or
     /// `open_without_driver`.
@@ -98,6 +114,36 @@ pub enum Op {
     InstallStatus { machine: String },
     /// Stops an install; what was done is kept.
     InstallCancel { machine: String },
+    /// Reinstalls an existing stopped machine in place, erasing its disk and snapshots.
+    StartOver {
+        machine: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qemu: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pvg_host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver_dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cores: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_mb: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk_gb: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<Secret>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_desktop: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh: Option<bool>,
+    },
     /// Closes an open pairing at once (rmhost's `pair close`); a device waiting is declined.
     PairClose { machine: String },
     /// Trusts the device waiting to be let in (rmhost's `pair accept`).
@@ -278,12 +324,22 @@ mod tests {
                 rmhost: None,
                 pvg_host: None,
                 scale: None,
+                refresh_hz: None,
+                guest_graphics: None,
             }
         );
         let start = parse_request(r#"{"v":1,"op":"start","machine":"win"}"#).unwrap();
         assert_eq!(
             start.op,
-            Op::Start { machine: "win".into(), qemu: None, rmhost: None, pvg_host: None, scale: None }
+            Op::Start {
+                machine: "win".into(),
+                qemu: None,
+                rmhost: None,
+                pvg_host: None,
+                scale: None,
+                refresh_hz: None,
+                guest_graphics: None,
+            }
         );
         assert_eq!(
             parse_request(r#"{"v":1,"id":1,"op":"shutdown","machine":"w"}"#).unwrap().op,
@@ -296,16 +352,28 @@ mod tests {
     }
 
     #[test]
-    fn a_start_may_carry_the_scale() {
-        let start = parse_request(r#"{"v":1,"op":"start","machine":"deb","scale":1}"#).unwrap();
-        assert!(matches!(start.op, Op::Start { scale: Some(1), .. }));
+    fn a_start_may_carry_the_scale_and_refresh_rate() {
+        let start =
+            parse_request(r#"{"v":1,"op":"start","machine":"deb","scale":1,"refresh_hz":240}"#).unwrap();
+        assert!(matches!(start.op, Op::Start { scale: Some(1), refresh_hz: Some(240), .. }));
         let request = Request {
             v: VERSION,
             id: 8,
-            op: Op::Start { machine: "deb".into(), qemu: None, rmhost: None, pvg_host: None, scale: Some(2) },
+            op: Op::Start {
+                machine: "deb".into(),
+                qemu: None,
+                rmhost: None,
+                pvg_host: None,
+                scale: Some(2),
+                refresh_hz: Some(240),
+                guest_graphics: None,
+            },
         };
         let text = serde_json::to_string(&request).unwrap();
-        assert_eq!(text, r#"{"v":1,"id":8,"op":"start","machine":"deb","scale":2}"#);
+        assert_eq!(text, r#"{"v":1,"id":8,"op":"start","machine":"deb","scale":2,"refresh_hz":240}"#);
+        assert_eq!(parse_request(&text).unwrap(), request);
+        let start = parse_request(r#"{"v":1,"op":"start","machine":"fed","guest_graphics":"kosm"}"#).unwrap();
+        assert!(matches!(start.op, Op::Start { guest_graphics: Some(ref way), .. } if way == "kosm"));
     }
 
     #[test]
@@ -325,7 +393,15 @@ mod tests {
         let request = Request {
             v: VERSION,
             id: 7,
-            op: Op::Start { machine: "w".into(), qemu: None, rmhost: None, pvg_host: None, scale: None },
+            op: Op::Start {
+                machine: "w".into(),
+                qemu: None,
+                rmhost: None,
+                pvg_host: None,
+                scale: None,
+                refresh_hz: None,
+                guest_graphics: None,
+            },
         };
         let text = serde_json::to_string(&request).unwrap();
         assert_eq!(text, r#"{"v":1,"id":7,"op":"start","machine":"w"}"#);

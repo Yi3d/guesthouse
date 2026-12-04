@@ -15,7 +15,7 @@ use std::path::PathBuf;
 ///
 /// # Safety
 /// `text` is null or points to a nul-terminated string.
-unsafe fn text<'a>(text: *const c_char) -> Option<&'a str> {
+pub(crate) unsafe fn text<'a>(text: *const c_char) -> Option<&'a str> {
     if text.is_null() {
         return None;
     }
@@ -139,6 +139,111 @@ pub unsafe extern "C" fn guesthouse_machine_set_remote_view(id: *const c_char, o
     })
 }
 
+/// Turns sharing copied text with machine `id` on or off (the `clipboard` key of its
+/// `machine.json`, off unless turned on). Answers `{"ok": true}` or `{"error": "..."}`. A running
+/// machine's window follows at once: the core passes nothing while it is off.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_set_clipboard(id: *const c_char, on: bool) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    into_c_string(match (store::default_folder(), id) {
+        (Some(machines), Some(id)) => match crate::clipboard::set_enabled(&machines, id, on) {
+            Ok(()) => json!({ "ok": true }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine is not text"),
+    })
+}
+
+/// Whether sharing copied text with machine `id` is on. False for an unknown machine.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_clipboard_shared(id: *const c_char) -> bool {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    store::default_folder().zip(id).is_some_and(|(machines, id)| {
+        store::clipboard_enabled(&store::default_folder_of(&machines, id).join(store::MACHINE_FILE))
+    })
+}
+
+/// Turns the sound of machine `id` on or off (the `sound` key of its `machine.json`, on unless
+/// turned off). Answers `{"ok": true}` or `{"error": "..."}`. A running machine keeps its sound
+/// as it started; the next start follows.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_set_sound(id: *const c_char, on: bool) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    into_c_string(match (store::default_folder(), id) {
+        (Some(machines), Some(id)) => match crate::sound::set_enabled(&machines, id, on) {
+            Ok(()) => json!({ "ok": true }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine is not text"),
+    })
+}
+
+/// Turns starting machine `id` with this Mac on or off (the `start_with_pc` key of its
+/// `machine.json`, off unless turned on). Answers `{"ok": true}` or `{"error": "..."}`.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_set_start_with_pc(id: *const c_char, on: bool) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    into_c_string(match (store::default_folder(), id) {
+        (Some(machines), Some(id)) => match crate::startup::set_start_with_pc(&machines, id, on) {
+            Ok(()) => json!({ "ok": true }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine is not text"),
+    })
+}
+
+/// Sets the way a Linux machine `id` reaches the GPU, `pvg` or `kosm` (the `guest_graphics` key of
+/// its `machine.json`). Answers `{"ok": true}` or `{"error": "..."}`. The guest follows from its
+/// next start.
+///
+/// # Safety
+/// Both are null or point to nul-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_set_guest_graphics(
+    id: *const c_char,
+    way: *const c_char,
+) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let (id, way) = unsafe { (text(id), text(way)) };
+    into_c_string(match (store::default_folder(), id, way) {
+        (Some(machines), Some(id), Some(way)) => match crate::guest_graphics::set(&machines, id, way) {
+            Ok(()) => json!({ "ok": true }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine or the way is not text"),
+    })
+}
+
+/// Whether the sound of machine `id` is on. True for a machine with no such key; false for an
+/// unknown machine.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_sound(id: *const c_char) -> bool {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    store::default_folder()
+        .zip(id)
+        .is_some_and(|(machines, id)| store::find(&machines, id).is_ok_and(|m| m.sound))
+}
+
 /// Changes a stopped machine's processors and memory. `request` is JSON with `cores`,
 /// `memory_mb`, `host_cores` and `host_memory_mb`. Returns `{"ok": true}` or
 /// `{"problems": [...]}`.
@@ -192,13 +297,31 @@ pub unsafe extern "C" fn guesthouse_machine_set_graphics(
     })
 }
 
-/// Records the size machine `id`'s screen should be so that it fills its window: the pixels and
-/// the scaling (100 or 200). For a running machine on the guarded path it is sent to the
-/// graphics process as its display mode, at most one a second (`screen_size::send`), so this
-/// can wait a second or more: call it off the main thread. Returns `{"ok": true, "applied":
-/// true, "mode": "WxH@60"}` when the graphics process took it, `{"ok": true, "applied": false,
-/// "why": "..."}` when it was not sent (QEMU's own device, a machine that is not running, or a
-/// newer size sent in its place), or `{"error": "..."}`.
+/// Grows stopped machine `id`'s raw disk image to `size_gb` GiB. Returns `{"ok": true,
+/// "size_bytes": N}` or `{"error": "..."}`.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_grow_disk(id: *const c_char, size_gb: u64) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    into_c_string(match (store::default_folder(), id) {
+        (Some(machines), Some(id)) => match create::grow_disk(&machines, id, size_gb) {
+            Ok(size_bytes) => json!({ "ok": true, "size_bytes": size_bytes }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine is not text"),
+    })
+}
+
+/// Records the size machine `id`'s screen should be so that it fills its window: the pixels,
+/// the scaling (100 or 200), and refresh rate (`refresh_hz`, 0 for 60 Hz). For a running machine on
+/// the guarded path it is sent to the graphics process as its display mode, at most one a second
+/// (`screen_size::send`), so this can wait a second or more: call it off the main thread. Returns
+/// `{"ok": true, "applied": true, "mode": "WxH@R"}` when the graphics process took it, `{"ok":
+/// true, "applied": false, "why": "..."}` when it was not sent (QEMU's own device, a machine that
+/// is not running, or a newer size sent in its place), or `{"error": "..."}`.
 ///
 /// # Safety
 /// `id` is null or points to a nul-terminated string.
@@ -208,13 +331,19 @@ pub unsafe extern "C" fn guesthouse_machine_set_wanted_screen(
     width_px: u32,
     height_px: u32,
     scaling_percent: u32,
+    refresh_hz: u32,
 ) -> *mut c_char {
     // SAFETY: passed on from the caller.
     let id = unsafe { text(id) };
     let Some(id) = id else {
         return into_c_string(error_json("the machine is not text"));
     };
-    let wanted = crate::screen_size::Wanted { width_px, height_px, scaling_percent };
+    let wanted = crate::screen_size::Wanted {
+        width_px,
+        height_px,
+        scaling_percent,
+        refresh_hz: crate::screen_size::clamp_refresh_hz(refresh_hz),
+    };
     if let Err(error) = crate::screen_size::record(id, wanted) {
         return into_c_string(error_json(&error));
     }
@@ -248,7 +377,7 @@ fn tell_screen(id: &str, wanted: crate::screen_size::Wanted) -> Result<crate::sc
     }
     let told = crate::screen_size::send(id, &launch.host_control, wanted)?;
     if let Told::Applied(mode) = &told {
-        // A Linux machine starts in it next time (store::default_modes). A folder that cannot be
+        // The machine starts in it next time (store::default_modes). A folder that cannot be
         // written to only loses that: the size was applied all the same.
         let folder = std::path::Path::new(&machine.folder);
         let _ = store::remember_screen_mode(folder, &machine.kind, mode);

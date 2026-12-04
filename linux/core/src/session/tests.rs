@@ -27,8 +27,11 @@ fn message(command: Command, size: usize) -> Vec<u8> {
 }
 
 fn session_with(cap: Option<u64>) -> TestSession {
+    session_of(MemoryLimits::new(StandIn::new().facts(), cap, 16 << 30))
+}
+
+fn session_of(limits: MemoryLimits) -> TestSession {
     let backend = StandIn::new();
-    let limits = MemoryLimits::new(backend.facts(), cap, 16 << 30);
     let mut config = Config::new(limits);
     config.frame_wait = Duration::ZERO;
     let mut session = Session::new(backend, SparseMemory::new(WINDOW_END), config);
@@ -202,9 +205,11 @@ mod failing;
 mod first_lock;
 mod frame_ring;
 mod freeing;
+mod gate_order;
 mod handles;
 mod indirect;
 mod map_bounds;
+mod memory_told;
 mod opening;
 mod restart;
 mod ring_owner;
@@ -464,13 +469,6 @@ mod adapter {
     #[test]
     fn unknown_queries_are_a_bare_status() {
         assert_eq!(query(&mut session(), 9999, 4, &[0; 4]), Status::NOT_SUPPORTED.0.to_le_bytes());
-    }
-
-    #[test]
-    fn segment_sizes_follow_the_cap() {
-        let reply = query(&mut session_with(Some(4 << 30)), AdapterQuery::SEGMENT_SIZES, 24, &[]);
-        assert_eq!(u64_at(&reply, 4), Ok(4 << 30));
-        assert_eq!(u64_at(&reply, 20), Ok(16 << 30));
     }
 
     fn registry_buffer(name: &str, value_type: u32) -> Vec<u8> {
@@ -2577,26 +2575,6 @@ mod queues {
         session.memory_mut().write_u64(queue_fence, 1).unwrap();
         let _ = session.poll(Instant::now());
         assert_eq!(session.memory().read_u64(fence).unwrap(), 7);
-    }
-
-    #[test]
-    fn a_present_token_comes_back_when_the_gpu_gets_there() {
-        let mut session = session();
-        session.backend_mut().run_work = true;
-        let context = create_context(&mut session, 0);
-        let (queue, _, queue_fence) = create_queue(&mut session, context);
-        submit(&mut session, queue, 1);
-        let mut request = message(Command::PresentToken, 0x38);
-        set_u32(&mut request, 0x18, context);
-        set_u64(&mut request, 0x20, 1);
-        set_u64(&mut request, 0x28, 2);
-        set_u64(&mut request, 0x30, 3);
-        send(&mut session, &request);
-        assert_eq!(session.take_notices().count(), 0);
-        session.memory_mut().write_u64(queue_fence, 1).unwrap();
-        let _ = session.poll(Instant::now());
-        let notices: Vec<_> = session.take_notices().collect();
-        assert_eq!(notices, [Notice::PresentDone { token: [1, 2, 3] }]);
     }
 
     #[test]

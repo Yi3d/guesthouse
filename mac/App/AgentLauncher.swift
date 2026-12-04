@@ -42,17 +42,52 @@ nonisolated enum AgentLauncher {
     /// The launchd label of the agent, which is also its mach service.
     private static let label = "com.ruxn.guesthouse.agent"
 
-    /// Registers the agent again when launchd lists it as enabled and yet holds no job for it, so
-    /// that a connection finds nobody: the job was taken out by hand, or the registration is
-    /// left from a copy of the app that is gone. A job that is there is left alone, whatever it
-    /// does: it may have machines running. Says whether there is a fresh registration to try.
-    static func registerAgainIfLost() async -> Bool {
-        if await run("/bin/launchctl", ["print", "gui/\(getuid())/\(label)"]) { return false }
-        let service = SMAppService.agent(plistName: plistName)
-        try? await service.unregister()
+    /// What launchd holds for the agent now (`launchctl print`).
+    static func job() async -> LaunchdJob {
+        LaunchdJob.read(await output("/bin/launchctl", ["print", "gui/\(getuid())/\(label)"]))
+    }
+
+    /// Takes the agent's registration out and makes it again, for a job that is not there (taken
+    /// out by hand, or left from a copy of the app that is gone) or cannot start (see
+    /// `LaunchdJob.spawnFailed`). `AgentRecovery` decides when; a running job is never touched,
+    /// it may have machines. Says whether there is a fresh registration to try.
+    ///
+    /// The registration is taken out by a second process, the app's own executable run with
+    /// `--unregister-agent`, because that is how it was done each time it worked. What decides
+    /// whether the new registration starts the agent is when it is made, not who takes the old
+    /// one out: on 2026-11-30 three versions of this function, taking it out in this process and
+    /// in a separate one, each registered again within seconds of the first failure and each got
+    /// the old launch constraint back (`launchctl print`: `LWCR` with the signing identifier, the
+    /// validation category and the team identifier, and `needs LWCR update`). The same steps
+    /// made after backgroundtaskmanagementd had logged `invalidateLaunchItem` for the agent, 16
+    /// seconds after the first failed start, worked four times out of four. `AgentRecovery.pause`
+    /// is that wait. The constraint goes stale when the kind of certificate changes (Apple
+    /// Development to Developer ID, or back), not between two builds signed alike.
+    static func registerAgain(because job: LaunchdJob) async -> Bool {
+        let report = await output(Bundle.main.executableURL?.path(percentEncoded: false) ?? "", ["--unregister-agent"])
+        if !LaunchdJob.unregisterWorked(report) {
+            log.notice("the separate unregister did not say it worked: \(report ?? "it did not end well", privacy: .public)")
+        }
+        // The new registration is made only once launchd holds no job for the agent.
+        if await !jobGone(within: 5) {
+            _ = await run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"])
+            guard await jobGone(within: 5) else {
+                log.error("launchd kept the agent's old job after it was unregistered")
+                return false
+            }
+        }
         guard case .ready = registerWithLaunchd() else { return false }
-        log.notice("launchd had lost the agent's job; registered it again")
+        log.notice("launchd's job for the agent was \(String(describing: job), privacy: .public); registered it again")
         return true
+    }
+
+    /// Waits for launchd to hold no job for the agent, and says whether that came.
+    private static func jobGone(within seconds: Int) async -> Bool {
+        for _ in 0..<(seconds * 5) {
+            if await self.job() == .none { return true }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        return await self.job() == .none
     }
 
     /// Ends an agent that has nothing running, so this app's own can take its place: it is taken
@@ -76,6 +111,23 @@ nonisolated enum AgentLauncher {
             try? await Task.sleep(for: .milliseconds(100))
         }
         return pid <= 1 || (kill(pid, 0) != 0 && errno == ESRCH)
+    }
+
+    /// Runs a program and returns what it printed, or nil when it did not end well.
+    private static func output(_ program: String, _ arguments: [String]) async -> String? {
+        await withCheckedContinuation { continuation in
+            let process = Process()
+            process.executableURL = URL(filePath: program)
+            process.arguments = arguments
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            // Read to the end first, so a long listing cannot fill the pipe and block the program.
+            do { try process.run() } catch { continuation.resume(returning: nil); return }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            continuation.resume(returning: process.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil)
+        }
     }
 
     /// Runs a program and says whether it ended well.

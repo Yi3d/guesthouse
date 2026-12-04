@@ -6,9 +6,11 @@
 //! whatever thread the framework raises them on, often from inside a write that is being served,
 //! so the socket's writing end has a lock.
 
+use crate::bypass::{self, Bypass};
 use crate::export::{self, Shown};
 use crate::guest_ram::{self, Shared};
 use crate::picture::{self, ModeText};
+use crate::refusals::Refusals;
 use crate::watch::{self, DRAWING, SERVING, Step};
 use crate::window;
 use crate::wire::{self, Access, Answer, MESSAGE_BYTES, Request};
@@ -17,7 +19,7 @@ use guesthouse_pvg_sys::{Config, Device, Error, Event, FrameSource, Glyph, Mode,
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,7 +62,7 @@ struct Told {
     /// How many of the guest's pictures were drawn into the window.
     drawn: AtomicU64,
     glyphs: AtomicU64,
-    refused: AtomicU64,
+    refused: Refusals,
     /// The picture's width above its height.
     size: AtomicU64,
 }
@@ -305,13 +307,16 @@ fn bind_private(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// What `greet` hands back: the socket's two ends, the device, and Kosmodrom if it is offered.
+type Greeted = (UnixStream, Arc<Mutex<UnixStream>>, Device, Option<Bypass>);
+
 /// Waits for QEMU, takes the guest's memory from it, and makes the device over it.
 fn greet(
     options: &Options,
     told: &Arc<Told>,
     view: Option<Sender<View>>,
     export: Option<Sender<Shown>>,
-) -> io::Result<(UnixStream, Arc<Mutex<UnixStream>>, Device)> {
+) -> io::Result<Greeted> {
     let listener = bind_private(&options.socket)?;
     eprintln!("pvg-host: waiting for QEMU on {}", options.socket.display());
     let (mut from_qemu, _) = listener.accept()?;
@@ -344,6 +349,7 @@ fn greet(
         shared.push(Shared { guest_address, length, file_offset, file });
     }
     let memory = guest_ram::map(shared)?;
+    let kosm = bypass::offered().map(|taker| (taker, memory.clone()));
 
     let to_qemu = Arc::new(Mutex::new(from_qemu.try_clone()?));
     let interrupts = Arc::clone(&to_qemu);
@@ -368,7 +374,7 @@ fn greet(
         serial: 1,
         modes: modes(&options.modes),
     };
-    let device = Device::new(memory, &config, move |event| match event {
+    let mut device = Device::new(memory, &config, move |event| match event {
         Event::Interrupt { source, vector: _ } => {
             heard.interrupts.fetch_add(1, Ordering::Relaxed);
             // The guest's function has one vector for each of the two devices.
@@ -380,27 +386,60 @@ fn greet(
             heard.size.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
             eprintln!("pvg-host: the guest's picture is {width} by {height}, format {format:#x}");
             show(View::Size(width, height));
-            publish(Shown::Size(width, height));
+            publish(Shown::Size(width, height, format));
         }
         Event::NewFrame => {
             heard.frames.fetch_add(1, Ordering::Relaxed);
             show(View::Frame);
             publish(Shown::Frame);
         }
-        Event::CursorShown(shown) => show(View::CursorShown(shown)),
-        Event::CursorMoved => show(View::CursorMoved),
+        Event::CursorShown(shown) => {
+            show(View::CursorShown(shown));
+            publish(Shown::CursorVisible(shown));
+        }
+        Event::CursorMoved => {
+            show(View::CursorMoved);
+            publish(Shown::CursorMoved);
+        }
         Event::CursorGlyph(glyph) => {
             note(&heard.glyphs, || format!("the cursor's picture is {} by {}", glyph.width, glyph.height));
+            publish(Shown::CursorGlyph(glyph.clone()));
             show(View::CursorGlyph(glyph));
         }
-        Event::Refused(refusal) => note(&heard.refused, || format!("not passed on: {refusal}")),
+        Event::Refused(refusal) => {
+            if let Some(line) = heard.refused.count(&refusal) {
+                eprintln!("pvg-host: {line}");
+            }
+        }
     })
     .map_err(io::Error::other)?;
-    send(
-        &to_qemu,
-        Answer::Ready { device_bytes: device.register_bytes(), mapper_bytes: device.mapper_register_bytes() },
-    )?;
-    Ok((from_qemu, to_qemu, device))
+    let (device_bytes, mapper_bytes) = (device.register_bytes(), device.mapper_register_bytes());
+    let Some((taker, kosm_memory)) = kosm else {
+        send(&to_qemu, Answer::Ready { device_bytes, mapper_bytes })?;
+        return Ok((from_qemu, to_qemu, device, None));
+    };
+    // Kosmodrom: READY offers it, and QEMU answers with the doorbell's file at once.
+    to_qemu.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).write_all(&bypass::transport::ready(
+        device_bytes,
+        mapper_bytes,
+        true,
+    ))?;
+    let (message, file) = guest_ram::receive(&mut from_qemu)?;
+    let (true, Some(file)) = (bypass::transport::is_doorbell(&message), file) else {
+        return Err(io::Error::other("QEMU took no Kosmodrom: its answer to READY is no doorbell"));
+    };
+    let raising = Arc::clone(&to_qemu);
+    let mut kosm = Bypass::new(
+        taker,
+        kosm_memory,
+        Arc::new(move || {
+            let _ = send(&raising, Answer::Interrupt(bypass::transport::VECTOR));
+        }),
+        device.frame_source(),
+    );
+    kosm.doorbell(file);
+    eprintln!("pvg-host: kosm is offered, with a doorbell");
+    Ok((from_qemu, to_qemu, device, Some(kosm)))
 }
 
 /// Does one register read for the guest. A read of a width the registers don't have is zero.
@@ -456,6 +495,7 @@ struct Extras<'a> {
     window: Option<&'a window::Handle>,
     view: Option<&'a Sender<View>>,
     export: Option<&'a export::Counts>,
+    control: &'a Path,
 }
 
 /// Answers one line from the control socket.
@@ -518,27 +558,54 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
                 format!(" window {width}x{height} seen {visible} cursor {cursor}{input}")
             });
             let export = extras.export.map_or(String::new(), export::Counts::line);
+            let reasons = told.refused.words();
             Ok(format!(
-                "ok picture {}x{} presented {by_guest} read {by_host} frames {} drawn {} interrupts {} refused {} spoiled {}{window}{export}",
+                "ok picture {}x{} presented {by_guest} read {by_host} frames {} drawn {} interrupts {} refused {} spoiled {}{reasons}{window}{export}",
                 size >> 32,
                 size & u64::from(u32::MAX),
                 told.frames.load(Ordering::Relaxed),
                 told.drawn.load(Ordering::Relaxed),
                 told.interrupts.load(Ordering::Relaxed),
-                told.refused.load(Ordering::Relaxed),
+                told.refused.all(),
                 device.spoiled(),
             ))
         }
+        "trace" => match rest.trim() {
+            "" => Ok(format!("ok {}", device.trace_status())),
+            seconds => match seconds.parse::<u64>() {
+                Ok(0) => Ok(format!("ok {}", device.stop_trace())),
+                // A second capture would take the first one's file: it is refused, not replaced.
+                Ok(_) if device.trace_running() => {
+                    Err(format!("a trace is running, trace 0 ends it: {}", device.trace_status()))
+                }
+                Ok(seconds) => start_trace(device, extras.control, seconds)
+                    .map(|head| format!("ok {head}"))
+                    .map_err(|error| format!("trace.txt: {error}")),
+                Err(_) => Err("trace takes a count of seconds, 0 to end one".to_owned()),
+            },
+        },
         // Without a window, the words the app and the scripts know, as they know them.
         _ if window.is_none() => {
-            Err("the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status".to_owned())
+            Err("the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status, trace [SECONDS]"
+                .to_owned())
         }
         _ => Err(
-            "the commands are: frame PATH, shown PATH, modes WxH@R[,WxH@R...], window WxH, fullscreen, close, input EVENT, status"
+            "the commands are: frame PATH, shown PATH, modes WxH@R[,WxH@R...], window WxH, fullscreen, close, input EVENT, status, trace [SECONDS]"
                 .to_owned(),
         ),
     };
     answer.unwrap_or_else(|why| format!("error {why}"))
+}
+
+fn start_trace(device: &Device, control: &Path, seconds: u64) -> io::Result<String> {
+    let path = control.with_file_name("trace.txt");
+    // A fresh private file for each trace. Don't follow a link or truncate a previous writer's file.
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let file = File::options().write(true).create_new(true).mode(0o600).open(path)?;
+    device.start_trace(seconds, file)
 }
 
 /// The mode list for a control socket's `modes`: one mode is a size, as a window's would be,
@@ -607,13 +674,14 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
     let to_view = window.map(|_| view.clone());
     let (to_export, exported) = mpsc::channel();
     let stop_export = to_export.clone();
-    let (mut from_qemu, to_qemu, mut device) =
+    let wake_export = to_export.clone();
+    let (mut from_qemu, to_qemu, mut device, mut kosm) =
         greet(options, &told, window.map(|_| view), publisher.as_ref().map(|_| to_export))?;
     eprintln!("pvg-host: the device is made, {} bytes of registers", device.register_bytes());
     // Declared after the device, so dropped before it.
     let (export_counts, _exporter) = match publisher {
         Some(publisher) => {
-            let (counts, thread) = export::start(publisher, device.frame_source(), exported);
+            let (counts, thread) = export::start(publisher, device.frame_source(), wake_export, exported);
             (Some(counts), Some(Exporter { shown: stop_export, thread: Some(thread) }))
         }
         None => (None, None),
@@ -682,12 +750,13 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
             return Err(error);
         }
         if waiting[1].revents != 0
-            && let Some(listener) = &control_listener
+            && let (Some(listener), Some(control)) = (&control_listener, &options.control)
         {
             let extras = Extras {
                 window: window.map(|window| &**window),
                 view: to_view.as_ref(),
                 export: export_counts.as_deref(),
+                control,
             };
             let modes = (options.modes.as_slice(), &offered);
             serve_control(&mut device, &told, extras, listener, modes);
@@ -745,6 +814,9 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
             }
             Some(Request::Reset) => {
                 SERVING.set(Step::Reset);
+                if let Some(kosm) = &mut kosm {
+                    kosm.reset();
+                }
                 match device.reset() {
                     Ok(()) => 0,
                     // The device can't be reset any more, and a process has room for one device.
@@ -760,6 +832,8 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
                     Err(error) => return Err(io::Error::other(error)),
                 }
             }
+            // Kosmodrom's messages have no answer.
+            None if kosm.as_mut().is_some_and(|kosm| kosm.message(&message)) => continue,
             _ => return Err(io::Error::other("QEMU sent a message this process doesn't know")),
         };
         send(&to_qemu, Answer::Reply(value))?;

@@ -47,7 +47,7 @@ nonisolated enum LaunchOptions {
     static let installStatus: String? = value(after: "--install-status")
     static let installCancel: String? = value(after: "--install-cancel")
 
-    /// `--tab overview|sharing|hardware|details`: the page a machine opens on, for trying each.
+    /// `--tab overview|sharing|hardware|snapshots|details`: the page a machine opens on, for trying each.
     static let tab: String? = value(after: "--tab")
 
     /// `--quit-after SECONDS`: quit the app that many seconds after launch.
@@ -55,6 +55,9 @@ nonisolated enum LaunchOptions {
 
     /// `--unregister-agent`: take the agent out of launchd and leave.
     static let unregisterAgent = CommandLine.arguments.contains("--unregister-agent")
+
+    /// `--at-login`: behave as if launched as a macOS login item (starts machines with `start_with_pc`).
+    static let atLogin = CommandLine.arguments.contains("--at-login")
 
     private static func value(after flag: String) -> String? {
         let arguments = CommandLine.arguments

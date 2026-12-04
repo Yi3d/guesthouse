@@ -4,6 +4,7 @@ use super::complete_host_driver;
 use super::desktop::{BOOT_LINE, SERIAL_FILE, count, wait_for_desktop};
 use super::identity::set_up_identity;
 use super::recipe;
+use super::serial_driver;
 use super::{KEY_POLL, Task, plan_for, start_if_there_is_room};
 use crate::agent::{QUICK_SECONDS, guest_script, make_password, make_token};
 use crate::context::Context;
@@ -65,11 +66,12 @@ const RIGHTS_SAID_MOST: usize = 400;
 
 /// Puts the guest's folder back to SYSTEM and administrators alone, at every start, before anything
 /// else is sent: setup does it in a guest made since, and this does it in one made before. A sign-in
-/// password Windows left in the registry moves to the LSA secret in the same go. What the
-/// guest says goes to the log, and the start goes on whatever it says.
+/// password Windows left in the registry moves to the LSA secret in the same go, and the tasks the
+/// guest runs at a sign-in come to run for whoever signs in. What the guest says goes to the log, and
+/// the start goes on whatever it says.
 pub(super) fn keep_guest_folder(task: &Task) {
     let script = guest_script(task.context, LOGON_SECRET_SCRIPT)
-        .and_then(|secret| Ok(format!("{secret}\n{}", account_script(task, RIGHTS_SCRIPT)?)));
+        .and_then(|secret| Ok(format!("{secret}\n{}", guest_script(task.context, RIGHTS_SCRIPT)?)));
     let said = match script {
         Ok(script) => task.ask_guest(&script, RIGHTS_SECONDS),
         Err(failure) => failure.0,
@@ -137,8 +139,7 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
         copy_writable(context.paths.guest_files().join(name), files.join(name))?;
     }
     copy_writable(context.paths.guest_files().join(SETMODE_FILE), files.join(SETMODE_FILE))?;
-    let rights = guest_script(context, RIGHTS_SCRIPT)?.replace(USER_MARK, machine.account());
-    fs::write(files.join(RIGHTS_SCRIPT), rights)?;
+    copy_writable(context.paths.guest_files().join(RIGHTS_SCRIPT), files.join(RIGHTS_SCRIPT))?;
     copy_writable(context.paths.guest_files().join(LOGON_SECRET_SCRIPT), files.join(LOGON_SECRET_SCRIPT))?;
     if machine.windows_maker() == Some(GpuMaker::Intel) {
         // Setup places Intel's loaders in the system folders with the script that does it at a start.
@@ -154,6 +155,15 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
     }
     if access.is_on(Service::Ssh) {
         copy_writable(context.paths.openssh_installer(), files.join(INSTALLER_ON_DISC))?;
+    }
+    // Setup puts in the driver of the agent's port, when this program folder has it.
+    let serial_driver = context.paths.serial_driver();
+    if serial_driver::has_driver(&serial_driver) {
+        let on_disc = files.join(serial_driver::DRIVER_ON_DISC);
+        fs::create_dir_all(&on_disc)?;
+        for name in serial_driver::DRIVER_FILES {
+            copy_writable(serial_driver.join(name), on_disc.join(name))?;
+        }
     }
     let password = make_password(context, machine)?;
     let zone = zones::host_zone(zones::HOST_ZONE_LINK);
@@ -274,6 +284,7 @@ fn check_guest(task: &Task) -> Result<()> {
 /// nothing, as a half-finished Windows isn't worth keeping.
 pub fn install(task: &mut Task) -> Result<()> {
     let context = task.context;
+    task.machine.needs_disk_image("have Windows installed again")?;
     if !task.machine.owns_files(context) {
         return Err(Failure::new(NOT_IN_FOLDER));
     }

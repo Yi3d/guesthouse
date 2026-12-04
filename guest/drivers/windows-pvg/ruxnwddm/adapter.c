@@ -59,6 +59,9 @@ static void find_resources(RUXNWDDM_ADAPTER *a)
 			} else if (memory_seen == 1) {
 				a->mapper_phys = d->u.Memory.Start;
 				a->mapper_length = d->u.Memory.Length;
+			} else if (memory_seen == 2) {
+				a->kosm_phys = d->u.Memory.Start;
+				a->kosm_length = d->u.Memory.Length;
 			}
 			memory_seen++;
 			break;
@@ -76,6 +79,8 @@ static void find_resources(RUXNWDDM_ADAPTER *a)
 	ruxnwddm_record_ulong(L"Bar0Length", a->regs_length);
 	ruxnwddm_record_ulong64(L"Bar2Address", (ULONG64)a->mapper_phys.QuadPart);
 	ruxnwddm_record_ulong(L"Bar2Length", a->mapper_length);
+	ruxnwddm_record_ulong64(L"Bar4Address", (ULONG64)a->kosm_phys.QuadPart);
+	ruxnwddm_record_ulong(L"Bar4Length", a->kosm_length);
 }
 
 // Reads the bank pvgfb wrote: reads only, the same ones ruxnpvg's display
@@ -152,6 +157,15 @@ NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 	status = ruxnwddm_scanout_open(a);
 	if (!NT_SUCCESS(status))
 		goto fail;
+	a->modes[0].width = a->scanout.width;
+	a->modes[0].height = a->scanout.height;
+	a->modes[0].refresh_hz = RUXNWDDM_REFRESH_HZ;
+	a->mode_count = 1;
+	a->active_mode = a->modes[0];
+	InterlockedExchange(&a->active_refresh_hz, RUXNWDDM_REFRESH_HZ);
+	InterlockedExchange(&a->hotplug_connected, 1);
+	InterlockedExchange(&a->modes_dirty, 0);
+	InterlockedExchange(&a->adopt_preferred, 0);
 	if (a->full) {
 		KeInitializeSpinLock(&a->va_map.lock);
 		ruxnwddm_fence_init(a);
@@ -160,6 +174,7 @@ NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 			status = pvg_start(a->pvg);
 		if (!NT_SUCCESS(status))
 			goto fail;
+		(void)kosm_start(a);
 	}
 
 	*views = RUXNWDDM_SOURCES;
@@ -177,8 +192,10 @@ fail:
 NTSTATUS ruxnwddm_stop(RUXNWDDM_ADAPTER *a)
 {
 	a->started = FALSE;
+	InterlockedExchange(&a->hotplug_connected, 0);
 	if (a->full) {
 		ruxnwddm_flip_stop(a);
+		kosm_stop(a);
 		// The screen and the tasks go while the ring still runs.
 		pvg_power_down(a->pvg);
 	}
@@ -223,11 +240,13 @@ NTSTATUS ruxnwddm_set_power(RUXNWDDM_ADAPTER *a, ULONG uid, DEVICE_POWER_STATE s
 		// runs; then the ring goes off before the device sleeps.
 		if (a->full) {
 			ruxnwddm_flip_power(a, FALSE);
+			kosm_stop(a);
 			pvg_power_down(a->pvg);
 		}
 		ruxnwddm_ring_stop(a);
 	} else if (a->full && a->started) {
 		pvg_power_up(a->pvg);
+		(void)kosm_start(a);
 		ruxnwddm_flip_power(a, TRUE);
 	}
 	a->adapter_power = state;
@@ -273,7 +292,8 @@ NTSTATUS ruxnwddm_query_child_relations(RUXNWDDM_ADAPTER *a, DXGK_CHILD_DESCRIPT
 	// the VGA one. Run rm2 showed Windows keeping an "internal" output
 	// off while the basic display driver's own output was on.
 	children[0].ChildCapabilities.HpdAwareness = HpdAwarenessInterruptible;
-	children[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_HD15;
+	children[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
+		a->full ? D3DKMDT_VOT_DISPLAYPORT_EXTERNAL : D3DKMDT_VOT_HD15;
 	children[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
 	children[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
 	children[0].AcpiUid = 0;
@@ -287,7 +307,8 @@ NTSTATUS ruxnwddm_query_child_status(RUXNWDDM_ADAPTER *a, DXGK_CHILD_STATUS *sta
 		return STATUS_INVALID_PARAMETER;
 	switch (status->Type) {
 	case StatusConnection:
-		status->HotPlug.Connected = a->started;
+		status->HotPlug.Connected =
+			(BOOLEAN)(a->started && InterlockedCompareExchange(&a->hotplug_connected, 0, 0) != 0);
 		return STATUS_SUCCESS;
 	case StatusRotation:
 		status->Rotation.Angle = 0;

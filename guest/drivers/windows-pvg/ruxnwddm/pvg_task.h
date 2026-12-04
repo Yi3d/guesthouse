@@ -13,8 +13,14 @@
 #define POOL_TAG_TEMP	'mxur'
 
 // How long a command that hands the GPU work is waited for: its stamp
-// comes when the work is done.
-#define TASK_TIMEOUT_MS		10000
+// comes when the work is done. Long, because the device compiles a
+// pipeline when it is first used and answers nothing meanwhile: when a
+// level loads, hundreds are first used at once (the Mac logged 632 shader
+// compiles in 100 s for the Wukong benchmark), and a wait given up after
+// 20 s left an object the guest took for never made while the device made
+// it a little later; every command buffer naming it was then held back and
+// the load stood still.
+#define TASK_TIMEOUT_MS		600000
 
 // Task ids run from 0 to 255, and 0 is the kernel task.
 #define TASK_FIRST_ID		1
@@ -45,8 +51,8 @@
 
 #define MAX_DESCRIPTION		0x4000
 #define MAX_HEAD		16
-#define MAX_RESOURCES		256
-#define MAX_BUFFERS		16
+#define MAX_RESOURCES		7168
+#define MAX_BUFFERS		128
 
 // The serializer's operations that make an object, as a description's tail
 // holds them, and the delete operation that belongs to each.
@@ -136,8 +142,12 @@ BOOLEAN tail_is_operation(const UCHAR *tail, ULONG bytes, ULONG id);
 struct pvg_object *task_object(struct pvg_task *task, ULONG id);
 NTSTATUS pvg_task_submit(RUXNWDDM_CLIENT *client, const struct ruxnpvg_submit *args,
 			 const struct ruxnpvg_resource *resources, const struct ruxnpvg_command_buffer *buffers);
+NTSTATUS pvg_task_queue(RUXNWDDM_CLIENT *client, const struct ruxnpvg_queue *args,
+			const struct ruxnpvg_resource *resources, const struct ruxnpvg_command_buffer *buffers,
+			struct ruxnpvg_queue_out *out);
+NTSTATUS pvg_task_wait(RUXNWDDM_CLIENT *client, const struct ruxnpvg_wait *args);
 NTSTATUS pvg_task_sync(RUXNWDDM_CLIENT *client, const struct ruxnpvg_sync *args, const ULONG *ids);
-BOOLEAN pvg_surface_texture_fits(const UCHAR *tail, ULONG surface_width);
+BOOLEAN pvg_surface_texture_fits(const UCHAR *tail, ULONG surface_width, ULONG surface_pixel_bytes);
 void pvg_view_note_texture(struct pvg_object *object, const UCHAR *tail, ULONG size);
 NTSTATUS pvg_view_check(struct pvg_task *task, const struct pvg_object *self, ULONG id, const UCHAR *tail,
 			ULONG size);

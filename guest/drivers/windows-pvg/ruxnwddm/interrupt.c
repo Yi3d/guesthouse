@@ -26,6 +26,14 @@ BOOLEAN ruxnwddm_interrupt(RUXNWDDM_ADAPTER *a, ULONG message)
 		}
 		return TRUE;
 	}
+	if (message == RUXNWDDM_MSG_KOSM) {
+		InterlockedIncrement64(&counts->other);
+		if (a->kosm) {
+			kosm_irq(a->kosm);
+			a->dxgk.DxgkCbQueueDpc(a->dxgk.DeviceHandle);
+		}
+		return TRUE;
+	}
 	if (!a->regs)
 		return TRUE;
 
@@ -44,6 +52,7 @@ BOOLEAN ruxnwddm_interrupt(RUXNWDDM_ADAPTER *a, ULONG message)
 		InterlockedIncrement64(&counts->empty);
 
 	ruxnwddm_ring_irq(a, fault != 0);
+	ruxnwddm_children_irq(a);
 	if (a->pvg)
 		pvg_interrupt(a->pvg, message, events);
 	a->dxgk.DxgkCbQueueDpc(a->dxgk.DeviceHandle);
@@ -57,8 +66,14 @@ BOOLEAN ruxnwddm_interrupt(RUXNWDDM_ADAPTER *a, ULONG message)
 void ruxnwddm_dpc(RUXNWDDM_ADAPTER *a)
 {
 	KeSetEvent(&a->ring.wake, IO_NO_INCREMENT, FALSE);
+	ruxnwddm_children_dpc(a);
 	if (a->pvg)
 		pvg_dpc(a->pvg);
-	if (a->full)
+	if (a->kosm)
+		kosm_dpc(a->kosm);
+	if (a->full) {
+		if (InterlockedExchange(&a->flip.immediate_pending, 0))
+			KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 		a->dxgk.DxgkCbNotifyDpc(a->dxgk.DeviceHandle);
+	}
 }

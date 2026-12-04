@@ -30,15 +30,31 @@ final class Library {
     var installsSeen: Set<String> = Set(UserDefaults.standard.stringArray(forKey: SettingsKey.installsSeen) ?? [])
     /// The machine chosen in the sidebar.
     var selection: Machine.ID?
+    /// Goes up with each request for a machine's driver or clipboard parts, made or taken back, so
+    /// the driver and Clipboard sections both read the core again.
+    var driverRequests = 0
     /// What the agent last refused, shown to the user.
-    var requestProblem: String?
+    var requestProblem: String? {
+        // A new problem belongs to the library window until the request says otherwise.
+        didSet { requestProblemScreen = nil }
+    }
+    /// The machine whose screen window made the request that failed, so the problem is shown
+    /// there. Nil for a request from the library window, where it is shown.
+    var requestProblemScreen: Machine.ID?
     let agent = AgentModel()
     /// Machines this run has already asked the agent to share.
     @ObservationIgnored private var askedToShare = Set<String>()
+    /// Whether Guesthouse was opened as a login item (or with `--at-login`).
+    @ObservationIgnored var launchedAtLogin = false
+    /// Whether login auto-start has already run for this app launch.
+    @ObservationIgnored private var autoStartedAtLogin = false
     /// What each running protected machine's graphics process last said, read every few seconds
     /// while the machine runs (not only while a tab that shows it is open).
     private(set) var graphics: [String: GraphicsCounts] = [:]
     @ObservationIgnored private var graphicsTimer: Timer?
+    /// A machine whose screen should open now: Start was pressed here and the machine is running.
+    /// The library window opens it, since windows are opened from views.
+    var screenToOpen: Machine.ID?
     /// The screens that are open, by machine folder, so the machine's pane can say how its
     /// screen is doing.
     var screens: [String: ScreenSession] = [:]
@@ -54,6 +70,27 @@ final class Library {
             self?.syncInstalls()
             self?.watchStarts()
             self?.repairInstalls()
+            self?.autoStartAtLoginIfNeeded()
+        }
+        agent.onMachineTransition = { [weak self] id, oldState, newStatus in
+            guard let self else { return }
+            let name = self.machines.first { $0.agentID == id }?.name ?? id
+            if let notice = NotificationRules.machineNotice(
+                enabled: Notifications.enabled, appActive: NSApp.isActive,
+                name: name, oldState: oldState, newStatus: newStatus)
+            {
+                Notifications.post(notice)
+            }
+        }
+        agent.onInstallTransition = { [weak self] id, oldState, newInstall in
+            guard let self else { return }
+            let name = self.machines.first { $0.agentID == id }?.name ?? id
+            if let notice = NotificationRules.installNotice(
+                enabled: Notifications.enabled, appActive: NSApp.isActive,
+                name: name, oldState: oldState, newInstall: newInstall)
+            {
+                Notifications.post(notice)
+            }
         }
         agent.onOlderAgent = { [weak self] older in
             guard let self else { return }
@@ -62,6 +99,7 @@ final class Library {
                 older: older.older, machines: older.machines.map(name), installing: older.installing.map(name),
                 canContinue: older.canContinue)
         }
+        agent.onAgentStuck = { [weak self] in self?.attention = .agentWontStart }
         graphicsTimer = Timer.scheduledTimer(withTimeInterval: Self.graphicsEvery, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.readGraphics() }
         }
@@ -95,6 +133,30 @@ final class Library {
             problem = error.localizedDescription
         }
         syncSharing()
+        autoStartAtLoginIfNeeded()
+    }
+
+    private func autoStartAtLoginIfNeeded() {
+        guard launchedAtLogin, !autoStartedAtLogin, agent.connected else { return }
+        autoStartedAtLogin = true
+        let entries = machines.map {
+            StartupPlan.Entry(id: $0.agentID, startable: $0.startable,
+                              startWithPC: $0.startWithPC, state: status(of: $0).state)
+        }
+        let ids = StartupPlan.machineIDsToAutoStart(launchedAtLogin: true, machines: entries)
+        for id in ids {
+            guard let machine = machines.first(where: { $0.agentID == id }) else { continue }
+            let (plan, problem) = startPlan(for: machine)
+            if plan == nil {
+                log.warning("Skipping login auto-start for \(machine.name, privacy: .public): \(problem ?? "missing tools", privacy: .public)")
+                continue
+            }
+            if startProblem(for: machine, ignoring: []) != nil {
+                log.warning("Skipping login auto-start for \(machine.name, privacy: .public): start check refused")
+                continue
+            }
+            start(machine)
+        }
     }
 
     /// The machine's one screen session, which the screen window, the preview and the sidebar's
@@ -137,10 +199,19 @@ final class Library {
             self.attention = lack
             return
         }
+        // The last start's word on a driver request, read before this start's log replaces it.
+        _ = Core.driverStatus(machine: machine.agentID, running: false)
         startedHere.insert(machine.agentID)
         let rmhost = self.rmhost.path
         let scale = Self.startScale(for: machine)
-        run { await self.agent.start(machine, qemu: plan.qemu, rmhost: rmhost, pvgHost: plan.pvgHost, scale: scale) }
+        let refreshHz = Self.startRefreshHz
+        // What the machine's settings show; a machine whose file names none is told nothing.
+        let guestGraphics = machine.kind == "linux" ? machine.guestGraphics : nil
+        run {
+            await self.agent.start(
+                machine, qemu: plan.qemu, rmhost: rmhost, pvgHost: plan.pvgHost,
+                scale: scale, refreshHz: refreshHz, guestGraphics: guestGraphics)
+        }
     }
 
     /// The scale a machine starts with: 2 when its screen is Sharp, 1 when Standard. As in the
@@ -150,21 +221,30 @@ final class Library {
         return ScreenPrefs.sharp(machine.id) && retina ? 2 : 1
     }
 
+    /// The host display's maximum refresh rate in Hz, clamped to what the guest device accepts.
+    static var startRefreshHz: Int {
+        WantedScreen.clampedRefreshHz(NSScreen.main?.maximumFramesPerSecond ?? WantedScreen.defaultRefreshHz)
+    }
+
     /// The program that shares screens with other devices, if it can be found.
     var rmhost: ToolLocation { ToolLocation.find(.rmhost) }
 
-    func shutDown(_ machine: Machine) {
-        run { await self.agent.shutDown(machine) }
+    /// `screen` is the machine whose screen window asks, so a failure shows there.
+    func shutDown(_ machine: Machine, fromScreen screen: Machine.ID? = nil) {
+        run(fromScreen: screen) { await self.agent.shutDown(machine) }
     }
 
     func forceOff(_ machine: Machine) {
         run { await self.agent.forceOff(machine) }
     }
 
-    func run(_ request: @escaping () async -> String?) {
+    /// Does a request of the agent's. A problem it comes back with is shown in the screen window
+    /// named by `screen`, or in the library window when there is none.
+    func run(fromScreen screen: Machine.ID? = nil, _ request: @escaping () async -> String?) {
         Task {
             if let problem = await request() {
                 requestProblem = problem
+                requestProblemScreen = screen
             }
         }
     }
@@ -174,7 +254,7 @@ final class Library {
     func runLaunchActions() {
         let actions: [(String?, (Machine) -> Void)] = [
             (LaunchOptions.start, { self.start($0) }),
-            (LaunchOptions.shutDown, shutDown),
+            (LaunchOptions.shutDown, { self.shutDown($0) }),
             (LaunchOptions.forceOff, forceOff),
         ]
         guard actions.contains(where: { $0.0 != nil }) || LaunchOptions.share != nil
@@ -310,4 +390,10 @@ enum SettingsKey {
     static let updateFound = "updateFound"
     /// The ids of installs whose "ready" screen has been shown.
     static let installsSeen = "installsSeen"
+    /// Whether desktop notifications are shown while Guesthouse is in the background.
+    static let notifications = "notifications"
+    /// Version last notified as available so the same update isn't posted repeatedly.
+    static let notifiedUpdateVersion = "notifiedUpdateVersion"
+    /// Whether desktop Command shortcuts go to the guest while a screen window has keyboard focus.
+    static let shortcutsOnFocus = ScreenPrefs.shortcutsOnFocusKey
 }

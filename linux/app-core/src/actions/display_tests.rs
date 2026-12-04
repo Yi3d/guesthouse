@@ -194,11 +194,12 @@ fn session_tasks_go_to_the_account_at_the_console_and_to_the_record_only_when_no
     fake_package(&rig.scratch, "build 1");
     rig.run(boot_display);
     let asked = guest.asked.lock().unwrap();
-    let from_windows = "$u=(Get-CimInstance Win32_ComputerSystem -ea 0).UserName; if(-not $u){$u='ana'};";
+    let from_windows = "$u=(Get-CimInstance Win32_ComputerSystem -ea 0).UserName; \
+         if(-not $u){$u=(Get-Process explorer -IncludeUserName -ea 0 | Sort-Object SessionId | Select -First 1).UserName}; \
+         if(-not $u){$u='ana'};";
     let take_over =
         asked.iter().find(|script| script.contains("& C:\\gpupv\\idd\\install-take-over.ps1")).unwrap();
-    assert!(take_over.contains(from_windows), "{take_over}");
-    assert!(take_over.ends_with("1920 1080 144 $u"), "{take_over}");
+    assert!(take_over.ends_with("1920 1080 144"), "the task is for whoever logs on: {take_over}");
     let apply = asked.iter().find(|script| script.contains("ghapply-display")).unwrap();
     assert!(apply.contains(from_windows), "{apply}");
     assert!(apply.contains("-UserId $u -LogonType Interactive"), "{apply}");
@@ -492,6 +493,35 @@ fn a_driver_that_has_shown_frames_only_goes_after_two_blank_boots_in_a_row() {
 }
 
 #[test]
+fn a_build_that_takes_a_running_drivers_place_gets_a_clean_start_before_its_judged() {
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "working", INSTALLED, true));
+    rig.say_this_build_is_in("build 1");
+    fake_package(&rig.scratch, "build 2");
+    guest.sends_frames.store(false, Ordering::Relaxed);
+    let state = rig.run(boot_display);
+    assert_eq!(guest.asked_for("take it out"), 0, "the swap may be what lost the picture");
+    assert_eq!((state.driver, state.package.as_str()), (Driver::Installed, "build 2"));
+    assert!(state.note.contains("no picture"), "{}", state.note);
+    let state = rig.run(boot_display);
+    assert_eq!(guest.asked_for("take it out"), 1, "a build that's black from a clean start goes");
+    assert_eq!(state.driver, Driver::Failed);
+}
+
+#[test]
+fn a_build_that_lost_its_picture_in_the_swap_is_kept_once_it_shows_one() {
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "working", INSTALLED, true));
+    rig.say_this_build_is_in("build 1");
+    fake_package(&rig.scratch, "build 2");
+    guest.sends_frames.store(false, Ordering::Relaxed);
+    rig.run(boot_display);
+    guest.sends_frames.store(true, Ordering::Relaxed);
+    let state = rig.run(boot_display);
+    assert_eq!((state.driver, state.shown_frames, state.blank_boots), (Driver::Installed, true, 0));
+    assert_eq!(state.note, "");
+    assert_eq!(guest.asked_for("take it out"), 0);
+}
+
+#[test]
 fn a_stopped_gpu_is_no_reason_to_give_up_on_the_driver() {
     let (rig, guest) = Rig::new().with(|context| Guest::new(context, "working", INSTALLED, false));
     guesthouse_daemon::gpu_note::write_note(&rig.context.run_folder(None), true).unwrap();
@@ -707,11 +737,30 @@ fn the_first_start_after_an_older_app_gives_an_intel_hardware_desktop_its_displa
 }
 
 #[test]
-fn an_older_apps_mark_on_another_card_is_kept() {
+fn an_older_apps_mark_gets_one_try_under_this_app_on_any_card() {
     let (rig, guest) = Rig::new().with(|context| Guest::new(context, "missing", INSTALLED, true));
     fake_package(&rig.scratch, "build 1");
     std::fs::create_dir_all(rig.machine.folder(&rig.context)).unwrap();
     fs::write(crate::display::state_file(&rig.context, &rig.machine), OLDER_APPS_STATE).unwrap();
+    guest.sends_frames.store(false, Ordering::Relaxed);
+    let state = rig.run(boot_display);
+    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 1, "the older app's mark is not kept");
+    assert_eq!(
+        (state.failed_package.as_str(), state.failed_on.as_str()),
+        ("build 1", crate::updates::VERSION)
+    );
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install"), 0);
+    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 1, "once per version");
+}
+
+#[test]
+fn a_driver_an_older_app_took_out_comes_back_when_it_shows_a_picture() {
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "missing", INSTALLED, true));
+    fake_package(&rig.scratch, "build 1");
+    std::fs::create_dir_all(rig.machine.folder(&rig.context)).unwrap();
+    fs::write(crate::display::state_file(&rig.context, &rig.machine), OLDER_APPS_STATE).unwrap();
+    let state = rig.run(boot_display);
+    assert_eq!((state.driver, state.shown_frames), (Driver::Installed, true));
+    assert_eq!((state.failed_package.as_str(), state.reason.as_str()), ("", ""));
+    assert_eq!(guest.asked_for("take it out"), 0);
 }

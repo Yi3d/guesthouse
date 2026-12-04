@@ -16,8 +16,11 @@
 #include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/mmu_notifier.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/ratelimit.h>
+#include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
 #include <linux/types.h>
@@ -38,6 +41,8 @@
 #endif
 
 #include "pvg_drm.h"
+#include "kosm_drm.h"
+#include "pvg_events.h"
 #include "ruxnpvg_proto.h"
 
 /*
@@ -57,6 +62,39 @@
  * the debugfs instrument sends of its own:
  */
 #define PVG_COMMAND_MAX_WORDS	256
+
+/*
+ * The longest payload a ring takes from this driver: a command is at most a
+ * ring's room, and a task's ring is 64 KiB, as the first ring's room is. The
+ * shared header's RUXNPVG_RING_MAX_WORDS, 2048, was the drivers' choice and
+ * held a submit's list to its 256.
+ */
+#define PVG_RING_MAX_WORDS	\
+	((RUXNPVG_CHILD_BYTES - RUXNPVG_COMMAND_HEADER_BYTES) / 4)
+/*
+ * The most resources a submit names, the Linux driver's choice: a program
+ * whose shaders choose textures by index out of one table names every
+ * texture it has in each submit, some thousand. One command carries the
+ * list, two words a resource (six in the older form, command 55), so a ring
+ * of 64 KiB bounds it at 8157 with sixteen command buffers; 8000 leaves the
+ * command under the ring's room. The shared header's RUXNPVG_MAX_RESOURCES,
+ * 256, stays what the Windows drivers take and what SYNC takes here, and
+ * above it a submit is counted as a long one.
+ */
+#define PVG_MAX_RESOURCES	8000
+#define PVG_MAX_RESOURCES_OLDER	2700
+/*
+ * The most command buffers a submit has, the Linux driver's choice too: a
+ * program's command buffer of some hundred segments went out sixteen a
+ * submit, each submit with the whole list and each waited for, and a
+ * segment that names every texture named them again in every one. Four
+ * words a command buffer: beside a list of 8000 the ring has room for 94.
+ * The older form's six words a resource leave no room beside its 2700, so
+ * it keeps the shared header's RUXNPVG_MAX_BUFFERS, 16, which stays what
+ * the Windows drivers take.
+ */
+#define PVG_MAX_BUFFERS		90
+#define PVG_MAX_BUFFERS_OLDER	RUXNPVG_MAX_BUFFERS
 
 /* The largest picture, in bytes: its device pages are named in one page. */
 #define PVG_SURFACE_MAX_BYTES	((u64)RUXNPVG_SURFACE_MAX_PAGES << RUXNPVG_PAGE_SHIFT)
@@ -106,6 +144,7 @@ struct pvg_ring {
 	u32 waited;			/* how far the device is known to have read */
 	u32 last_stamp;
 	u64 late;			/* stamps found with no interrupt for them */
+	bool full;			/* ring-full noted, until a command goes in */
 
 	wait_queue_head_t wait;
 	spinlock_t irq_lock;		/* the fields below */
@@ -127,6 +166,11 @@ struct pvg_flip_counts {
 	u64 by_look;	/* the same, noticed by the sender after the stamp */
 	u64 timed_out;	/* no word from the device in time */
 	u64 by_timer;	/* left to the vblank timer */
+	u64 word_after_tick;	/* paced, the word came after the tick that followed the kick */
+	u64 late_kick;		/* paced, kicked just after a tick no flip had used: taken there */
+	u64 vrr;	/* with adaptive sync: ended at the device's word */
+	u64 vrr_held;	/* the same, but held: faster than the mode */
+	u64 vrr_floor;	/* of those, held to one frame time after the last, not to a tick */
 };
 
 /* What the device was told of the cursor, for debugfs. */
@@ -148,6 +192,23 @@ struct pvg_mode {
 	u16 height;
 	u16 refresh;	/* in Hz; 0 where the device names none */
 };
+
+/*
+ * One of the last notable things, for debugfs' events: see pvg_events.h and
+ * pvg_events.c. The time is the kernel log's clock.
+ */
+struct pvg_event {
+	u64 seq;
+	u64 time;
+	pid_t pid;			/* 0 from an interrupt */
+	char comm[TASK_COMM_LEN];
+	u16 code;
+	u16 task;			/* the task's id, 0 for none */
+	s64 a, b, c;
+};
+
+/* How many events are kept: the last ones, the oldest go. A power of two. */
+#define PVG_EVENTS	512
 
 #define PVG_MAX_MODES	32
 
@@ -236,12 +297,31 @@ struct pvg_device {
 	struct delayed_work settle_work;
 
 	/*
-	 * A page flip whose frame the device has not yet said it has shown.
-	 * Under drm.event_lock.
+	 * A page flip whose frame the device has not yet said it has shown
+	 * (pvg_flip.c). Under drm.event_lock.
 	 */
 	struct drm_pending_vblank_event *flip_event;
 	bool flip_kicked;
+	/* The vblank count when the device was told of the flip's frame. */
+	u64 flip_kick_seq;
+	/* The vblank count the last flip's event went out with (or will, when armed). */
+	u64 flip_end_seq;
 	struct timer_list flip_timer;
+	/*
+	 * Adaptive sync (pvg_flip.c): whether the waiting flip ends at the
+	 * device's word, the mode's frame time in ns, and when the last such
+	 * flip ended or is to end. Under drm.event_lock.
+	 */
+	bool flip_vrr;
+	s64 vrr_period_ns;
+	ktime_t vrr_last_end;
+	/*
+	 * With pvg.vrr_floor=1: a flip whose word came sooner than one frame
+	 * time after the last waits for vrr_timer, set to that time, and its
+	 * event goes out stamped with it. vrr_holding is under drm.event_lock.
+	 */
+	struct hrtimer vrr_timer;
+	bool vrr_holding;
 	/* What this commit's frame is, between the plane's update and the flush. */
 	bool frame_dirty;
 	struct pvg_surface *frame_surface;
@@ -252,6 +332,8 @@ struct pvg_device {
 	struct pci_dev *pdev;
 	void __iomem *regs;
 	unsigned int vectors;		/* MSI vectors granted */
+	/* Kosmodrom, where the device has it (pvg_kosm.c), else NULL. */
+	struct pvg_kosm *kosm;
 	struct pvg_ring ring;
 	/* The mapper's device and the display, where the mapper's path runs. */
 	struct pvg_mapper *mapper;
@@ -259,6 +341,12 @@ struct pvg_device {
 	bool display_live;		/* the handler may look at the display */
 	/* The ids of the tasks that open files have, 1 to 255. */
 	struct ida task_ids;
+	/*
+	 * Every task there is, for debugfs' tasks. The lock is held only to
+	 * add a task, take one out, and take its ring away from it.
+	 */
+	spinlock_t task_list_lock;
+	struct list_head task_list;
 	/*
 	 * Child rings, see pvg_child.c: their ids, the rings there are, where
 	 * their senders sleep, how many looks ended a job, and the work item
@@ -282,6 +370,10 @@ struct pvg_device {
 	atomic_t tasks;			/* how many there are */
 	atomic64_t submits;
 	atomic64_t submits_refused;
+	atomic64_t submits_long;	/* naming more than RUXNPVG_MAX_RESOURCES */
+	atomic_t resources_most;	/* the most one submit named */
+	atomic64_t submits_many;	/* of more than RUXNPVG_MAX_BUFFERS command buffers */
+	atomic_t buffers_most;		/* the most command buffers one submit had */
 	atomic64_t queued;		/* of the submits, those by QUEUE */
 	atomic64_t held_back;		/* of those, held back for fences going in */
 	atomic64_t held_cancelled;	/* of those, never sent: their file ended */
@@ -289,9 +381,32 @@ struct pvg_device {
 	atomic64_t ring_full;		/* the first ring, -ENOSPC */
 	atomic64_t child_full_bytes;	/* a child ring, by its bytes */
 	atomic64_t child_full_jobs;	/* a child ring, by its 512 jobs */
+	/*
+	 * delete_nowait (pvg_delete.c) and room_read (pvg_child.c): DELETEs
+	 * put into a task's ring without a wait for their stamp, of them those
+	 * the device did not stamp as done, object numbers a new object waited
+	 * for, destroys that waited for held-back submits to go into the ring,
+	 * and the register reads a sender made for a fresh read position, with
+	 * the clock of the last one.
+	 */
+	atomic64_t deletes_queued;
+	atomic64_t deletes_failed;
+	atomic64_t deletes_waited;
+	atomic64_t deletes_flushed;
+	atomic64_t room_reads;
+	atomic64_t room_read_at;
 
 	spinlock_t counts_lock;
 	struct pvg_irq_counts counts;
+	u32 fault;			/* the fault register as last read, under counts_lock */
+
+	/* The last notable things, see pvg_events.c. NULL if there was no memory. */
+	spinlock_t events_lock;
+	u64 events_seq;			/* how many there were */
+	struct pvg_event *events;
+
+	/* The mode last set, for debugfs' info. */
+	struct pvg_mode shown;
 
 	/*
 	 * The driver took the screen from the firmware at probe (the module's
@@ -308,6 +423,9 @@ struct pvg_device {
 /* For tests (reload.diff), in pvg_task.c. */
 extern unsigned int pvg_test_leave;
 extern bool pvg_test_no_retry;
+/* Switches that may be turned while the driver runs: pvg_delete.c, pvg_child.c. */
+extern bool pvg_delete_nowait;
+extern bool pvg_room_read;
 
 static inline struct pvg_device *to_pvg(struct drm_device *drm)
 {
@@ -357,9 +475,19 @@ struct pvg_job {
 	u32 stamp;
 	u32 start;		/* the ring's written count where it starts */
 	u32 length;
+	u32 number;		/* the command's, set by pvg_child_queue() */
 	bool refused;
 	int result;
 	void (*done)(struct pvg_job *job, int result);
+	/*
+	 * Who sent it, for the line of a refused command: a submit's number,
+	 * its task and the thread that called QUEUE. 0 for a command of the
+	 * driver's own.
+	 */
+	u64 submit;
+	u32 task;
+	pid_t pid;
+	char comm[TASK_COMM_LEN];
 };
 
 static inline bool pvg_job_ended(struct pvg_job *job)
@@ -378,6 +506,8 @@ int pvg_child_queue(struct pvg_device *pvg, struct pvg_child *child, u32 number,
 		    const u32 *payload, unsigned int words, struct pvg_job *job);
 int pvg_child_wait_room(struct pvg_device *pvg, struct pvg_child *child,
 			unsigned long deadline, bool interruptible);
+int pvg_child_wait_job(struct pvg_device *pvg, struct pvg_child *child,
+		       struct pvg_job *job, unsigned long deadline);
 bool pvg_child_retire(struct pvg_device *pvg, struct pvg_child *child, bool late);
 bool pvg_children_look(struct pvg_device *pvg, bool late);
 void pvg_signal_soon(struct pvg_device *pvg);
@@ -397,6 +527,12 @@ void pvg_kms_exit(struct pvg_device *pvg);
 void pvg_kms_frame_kicked(struct pvg_device *pvg);
 void pvg_kms_frame_shown(struct pvg_device *pvg, bool from_irq);
 void pvg_kms_modes_changed(struct pvg_device *pvg);
+void pvg_flip_init(struct pvg_device *pvg);
+void pvg_flip_exit(struct pvg_device *pvg);
+void pvg_flip_take(struct pvg_device *pvg, struct drm_crtc_state *state);
+void pvg_flip_cancel(struct pvg_device *pvg);
+int pvg_flip_offer_vrr(struct pvg_device *pvg);
+bool pvg_flip_commit_waits(struct pvg_device *pvg, const struct drm_crtc_state *state);
 
 /*
  * A picture in guest memory that the mapper's device can give a mapping id:
@@ -466,16 +602,47 @@ struct drm_gem_object *pvg_prime_import(struct drm_device *drm,
 
 /* What an open file has: its task, once it has needed one. See pvg_task.c. */
 struct pvg_file {
-	struct mutex lock;		/* the task's making */
+	struct mutex lock;		/* the task's making, and the Kosmodrom context */
 	struct pvg_task *task;
+	struct pvg_kosm_ctx *kosm;	/* the file's Kosmodrom context, if opened */
+	/*
+	 * The address space that opened the context (held by mmgrab), the only
+	 * one that may use it. The context ends with it, not only with the
+	 * file: a child forked without exec keeps the file (pvg_kosm_file.c).
+	 */
+	struct mm_struct *kosm_mm;
+#if IS_ENABLED(CONFIG_MMU_NOTIFIER)
+	struct mmu_notifier kosm_mn;
+	bool kosm_mn_on;
+#endif
 };
 
-#define PVG_IOCTL_COUNT	(DRM_PVG_BO_INFO + 1)
+#define PVG_IOCTL_COUNT	(DRM_PVG_BYPASS_GATE + 1)
 extern const struct drm_ioctl_desc pvg_ioctls[PVG_IOCTL_COUNT];
 int pvg_file_open(struct drm_device *drm, struct drm_file *file);
 void pvg_file_release(struct drm_file *file);
 void pvg_file_postclose(struct drm_device *drm, struct drm_file *file);
 struct pvg_task *pvg_file_task(struct drm_file *file);
+
+/* Kosmodrom, the second way to the Mac's GPU (pvg_kosm*.c). */
+struct pvg_kosm;
+struct pvg_kosm_ctx;
+struct attribute_group;
+struct seq_file;
+struct vm_area_struct;
+int pvg_kosm_probe(struct pvg_device *pvg);
+void pvg_kosm_remove(struct pvg_device *pvg);
+void pvg_kosm_file_close(struct drm_file *file);
+bool pvg_kosm_owns_mmap(struct vm_area_struct *vma);
+int pvg_kosm_mmap(struct file *filp, struct vm_area_struct *vma);
+void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg);
+extern const struct attribute_group *pvg_kosm_groups[];
+int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_region_free_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_wait_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_gate_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_task_place(struct pvg_task *task, struct pvg_bo *bo);
 int pvg_task_address(struct pvg_task *task, struct pvg_bo *bo, u64 *address);
 void pvg_task_unplace(struct pvg_task *task, struct pvg_bo *bo);
@@ -493,6 +660,42 @@ int pvg_display_cursor_glyph(struct pvg_device *pvg, const void *pixels,
 int pvg_display_cursor_show(struct pvg_device *pvg, bool show);
 void pvg_display_cursor_move(struct pvg_device *pvg, u32 x, u32 y);
 void pvg_display_irq(struct pvg_device *pvg);
+
+/*
+ * Notes an event, see pvg_events.h: in the ring, and for a fault in the
+ * kernel's log with the code before FMT. TASK is a task's id or 0.
+ */
+void pvg_event(struct pvg_device *pvg, u32 task, enum pvg_code code, s64 a,
+	       s64 b, s64 c);
+int pvg_events_init(struct pvg_device *pvg);
+void pvg_current_comm(char *comm);
+struct seq_file;
+void pvg_events_show(struct seq_file *m, struct pvg_device *pvg);
+
+#define pvg_report(pvg, task, code, a, b, c, fmt, ...)				\
+do {										\
+	static DEFINE_RATELIMIT_STATE(_pvg_rs, DEFAULT_RATELIMIT_INTERVAL,	\
+				      DEFAULT_RATELIMIT_BURST);			\
+	struct pvg_device *_pvg = (pvg);					\
+	const int _log = pvg_code_log(code);					\
+										\
+	if (!(_log & PVG_LOG_RL) || __ratelimit(&_pvg_rs)) {			\
+		pvg_event(_pvg, (task), (code), (a), (b), (c));			\
+		if (_log & PVG_LOG_ERR)						\
+			dev_err(&_pvg->pdev->dev, "E%02u %s: " fmt,		\
+				(unsigned int)(code), pvg_code_name(code),	\
+				##__VA_ARGS__);					\
+		else if (_log & PVG_LOG_WARN)					\
+			dev_warn(&_pvg->pdev->dev, "E%02u %s: " fmt,		\
+				 (unsigned int)(code), pvg_code_name(code),	\
+				 ##__VA_ARGS__);				\
+	}									\
+} while (0)
+
+/* For debugfs' info and tasks, in pvg_task.c and pvg_child.c. */
+void pvg_tasks_info(struct seq_file *m, struct pvg_device *pvg);
+void pvg_child_state(struct pvg_child *child, u32 *id, u32 *bytes, u32 *jobs);
+u32 pvg_child_id(struct pvg_child *child);
 
 void pvg_debugfs_init(struct pvg_device *pvg);
 void pvg_debugfs_exit(struct pvg_device *pvg);

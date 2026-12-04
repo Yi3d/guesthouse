@@ -3,7 +3,7 @@
 //! `machine.json` with the machine's settings. The store lists what is there and works out what
 //! starting a machine needs from it.
 
-use crate::launch::{DEFAULT_MODES, DEFAULT_SCALE, Graphics, InstallerBoot, LINUX, Launch};
+use crate::launch::{DEFAULT_MODES, DEFAULT_SCALE, Graphics, InstallerBoot, Launch};
 use guesthouse_state_core::common::State;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -95,12 +95,32 @@ struct Settings {
     /// Off unless the person turned it on: nothing listens for other devices by default.
     #[serde(default)]
     allow_remote_view: bool,
+    /// A privacy choice, so off unless the person turned it on, as on the Linux host: no text
+    /// crosses between the Mac's clipboard and a machine's.
+    #[serde(default)]
+    clipboard: bool,
+    /// Sound for a machine, on unless the person turned it off, as on the Linux host. Off,
+    /// the guest's sound card plays into nothing.
+    #[serde(default = "default_on")]
+    sound: bool,
+    /// Whether the machine starts when Guesthouse opens at login.
+    #[serde(default)]
+    start_with_pc: bool,
     /// Where the graphics device lives. A file without the key means the guarded path, which is
     /// what every machine is meant to use; `qemu` is chosen on purpose.
     #[serde(default)]
     graphics: Graphics,
     #[serde(default)]
     remote_port: Option<u16>,
+    /// A Linux machine's processors in x86's memory ordering (`launch::ACCEL_TSO`), which FEX's
+    /// x86 programs then run without ordering of their own. Off without the key; no window sets
+    /// it yet.
+    #[serde(default)]
+    tso: bool,
+    /// A Linux machine's way to the GPU, `pvg` or `kosm` (`guest_graphics`). Without the key the
+    /// guest is told nothing and keeps its own; a value that is neither stops the start.
+    #[serde(default)]
+    guest_graphics: Option<String>,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -116,6 +136,8 @@ pub struct Machine {
     pub frames: Option<String>,
     /// The QMP socket that takes the machine's input, if it has one.
     pub qmp: Option<String>,
+    /// The socket of a Linux or Windows machine's clipboard port, if the agent starts it.
+    pub clipboard: Option<String>,
     /// Where it stands as the store knows it (always off); the agent knows better once it runs.
     pub state: State,
     /// The machine's own folder.
@@ -127,8 +149,16 @@ pub struct Machine {
     pub modes: Vec<String>,
     /// Whether the person allowed other devices to view this machine's screen.
     pub remote_view: bool,
+    /// Whether the person turned on sharing copied text with this machine (`clipboard`).
+    pub clipboard_shared: bool,
+    /// Whether the machine's sound plays on the Mac (`sound`, on unless turned off).
+    pub sound: bool,
+    /// Whether the machine starts when Guesthouse opens at login (`start_with_pc`, off unless turned on).
+    pub start_with_pc: bool,
     /// `guarded` (the graphics process behind QEMU's pvg-fwd) or `qemu` (QEMU's own device).
     pub graphics: String,
+    /// A Linux machine's way to the GPU as its file says (`guest_graphics`), if it says one.
+    pub guest_graphics: Option<String>,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
     #[serde(skip)]
@@ -190,6 +220,8 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         ),
         None => (settings.frames, settings.qmp),
     };
+    // Only a Linux machine has a way to the GPU.
+    let guest_graphics = settings.guest_graphics.filter(|_| settings.kind == crate::launch::LINUX);
     Ok(Machine {
         id,
         name: settings.name,
@@ -199,15 +231,37 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         disk: resolve(folder, &settings.disk).display().to_string(),
         frames,
         qmp,
+        clipboard: launch
+            .as_ref()
+            .filter(|launch| crate::launch::has_clipboard_port(&launch.kind))
+            .map(|launch| launch.clipboard_socket.display().to_string()),
         state: State::Off,
         folder: folder.display().to_string(),
         startable: launch.is_some(),
         modes: launch.as_ref().map(|l| l.modes.clone()).unwrap_or_default(),
         remote_view: settings.allow_remote_view,
+        clipboard_shared: settings.clipboard,
+        sound: settings.sound,
+        start_with_pc: settings.start_with_pc,
         graphics: settings.graphics.name().to_string(),
+        guest_graphics,
         remote_port: settings.remote_port,
         launch,
     })
+}
+
+/// Whether the `machine.json` at `file` has the clipboard on. Off when the key is absent, or the
+/// file is missing or not valid.
+pub fn clipboard_enabled(file: &Path) -> bool {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|settings| settings["clipboard"].as_bool())
+        .unwrap_or(false)
+}
+
+fn default_on() -> bool {
+    true
 }
 
 /// A path from `machine.json`: as it is when absolute, else inside the machine's own folder.
@@ -224,25 +278,25 @@ fn installer_boot(folder: &Path, settings: &Settings) -> Option<InstallerBoot> {
     })
 }
 
-/// The file in a Linux machine's folder that keeps the last mode its screen window had, which the
+/// The file in a machine's folder that keeps the last mode its screen window had, which the
 /// graphics process took.
 pub const SCREEN_MODE_FILE: &str = "screen-mode";
 
-/// The modes of a machine whose file names none. Windows' are run.sh's, the smallest first, as
-/// they always were. A Linux guest's desktop comes up in the size its screen window last had,
-/// with only the modes no larger behind it: a guest's driver or compositor may take the largest
-/// whatever the order, as pvg-host's own window knows. With no size kept, run.sh's largest
-/// first, so it starts at a size worth showing before the window, if any, gives its own.
-fn default_modes(folder: &Path, kind: &str) -> Vec<String> {
+/// The modes of a machine whose file names none. Both Linux and Windows guests start at the
+/// size their screen window last had, with only the modes no larger behind it: a guest's driver
+/// or compositor may take the largest whatever the order, as pvg-host's own window knows. With
+/// no size kept, run.sh's largest comes first (`1920x1080@60`), so the guest starts at a size
+/// worth showing before the window, if any, gives its own.
+fn default_modes(folder: &Path) -> Vec<String> {
     let mut modes: Vec<String> = DEFAULT_MODES.iter().map(|mode| mode.to_string()).collect();
-    if kind != LINUX {
-        return modes;
-    }
     modes.reverse();
     let last = fs::read_to_string(folder.join(SCREEN_MODE_FILE)).unwrap_or_default();
     let last = last.trim();
     if let Some((width, height)) = mode_size(last) {
-        modes.retain(|mode| mode_size(mode).is_some_and(|(w, h)| w <= width && h <= height) && mode != last);
+        modes.retain(|mode| {
+            mode_size(mode).is_some_and(|(w, h)| w <= width && h <= height)
+                && mode_size(mode) != Some((width, height))
+        });
         modes.insert(0, last.to_string());
     }
     modes
@@ -280,11 +334,10 @@ fn is_mode(text: &str) -> bool {
     )
 }
 
-/// Keeps `mode`, which the graphics process of the Linux machine in `folder` took for its screen
-/// window, as the first mode of its next start. Nothing for other machines, or for a mode that
-/// is not one.
-pub fn remember_screen_mode(folder: &Path, kind: &str, mode: &str) -> io::Result<()> {
-    if kind != LINUX || !is_mode(mode) {
+/// Keeps `mode`, which the graphics process of the machine in `folder` took for its screen
+/// window, as the first mode of its next start. Nothing for a mode that is not one.
+pub fn remember_screen_mode(folder: &Path, _kind: &str, mode: &str) -> io::Result<()> {
+    if !is_mode(mode) {
         return Ok(());
     }
     fs::write(folder.join(SCREEN_MODE_FILE), format!("{mode}\n"))
@@ -295,7 +348,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
     let code = settings.firmware_code.as_deref()?;
     let vars = settings.firmware_vars.as_deref()?;
     let run_dir = run_folder(folder.parent()?, id);
-    let modes = settings.modes.clone().unwrap_or_else(|| default_modes(folder, &settings.kind));
+    let modes = settings.modes.clone().unwrap_or_else(|| default_modes(folder));
     Some(Launch {
         graphics: settings.graphics,
         kind: settings.kind.clone(),
@@ -303,6 +356,12 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         scale: DEFAULT_SCALE,
         // The Mac's, when the machine starts (agent).
         keyboard: None,
+        // The QEMU's, when the machine starts (agent).
+        sound: false,
+        sound_on: settings.sound,
+        // Asked for here; the agent leaves it off when its QEMU does not know it.
+        tso: settings.kind == crate::launch::LINUX && settings.tso,
+        guest_graphics: settings.guest_graphics.clone().filter(|_| settings.kind == crate::launch::LINUX),
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,
@@ -320,6 +379,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         control_socket: run_dir.join("qmp.sock"),
         input_socket: run_dir.join("input.sock"),
         remote_socket: run_dir.join("remote.sock"),
+        clipboard_socket: run_dir.join("clip.sock"),
         run_dir,
     })
 }
@@ -423,6 +483,7 @@ mod tests {
         assert_eq!(machine.state, State::Off);
         assert_eq!(machine.frames, None);
         assert_eq!(machine.qmp, None);
+        assert_eq!(machine.clipboard, None, "a machine the agent does not start has no port");
         assert_eq!(machine.folder, store.join("win").display().to_string());
     }
 
@@ -545,6 +606,8 @@ mod tests {
         assert_eq!(machine.frames.as_deref(), Some("guesthouse.win"));
         assert_eq!(machine.qmp, Some(run.join("input.sock").display().to_string()));
         assert_eq!(machine.modes, ["1024x768@60"]);
+        // The app gives a Windows machine the clipboard's port, as it does a Linux one.
+        assert_eq!(machine.clipboard, Some(run.join("clip.sock").display().to_string()));
         let launch = machine.launch.unwrap();
         // Relative names are inside the machine's folder, absolute ones stay as they are.
         assert_eq!(launch.disk, machines.join("win/win.img"));
@@ -570,7 +633,7 @@ mod tests {
         let machine = list(&machines).unwrap().machines.remove(0);
         assert_eq!(machine.frames.as_deref(), Some("mine.frames"));
         let modes = machine.launch.unwrap().modes;
-        assert_eq!(modes, ["640x480@60", "1024x768@60", "1280x800@60", "1920x1080@60"]);
+        assert_eq!(modes, ["1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]);
     }
 
     #[test]
@@ -604,13 +667,45 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_machine_keeps_run_sh_s_modes_and_no_screen_mode_file() {
+    fn only_a_linux_machine_whose_file_says_tso_true_asks_for_x86_ordering() {
+        let store = scratch();
+        let machines = store.join("Machines");
+        for (id, kind, tso) in [
+            ("on", "linux", r#", "tso": true"#),
+            ("off", "linux", r#", "tso": false"#),
+            ("none", "linux", ""),
+            ("win", "windows", r#", "tso": true"#),
+        ] {
+            add_machine(
+                &machines,
+                id,
+                &format!(
+                    r#"{{"name": "{id}", "kind": "{kind}", "cores": 1, "memory_mb": 1, "disk": "d",
+                        "firmware_code": "c", "firmware_vars": "v"{tso}}}"#
+                ),
+            );
+        }
+        let tso = |id: &str| find(&machines, id).unwrap().launch.unwrap().tso;
+        assert!(tso("on"));
+        assert!(!tso("off"));
+        assert!(!tso("none"));
+        assert!(!tso("win"));
+    }
+
+    #[test]
+    fn a_windows_machine_starts_largest_first_and_remembers_screen_mode_without_duplicate_size() {
         let store = scratch();
         let folder = store.join("win");
         fs::create_dir_all(&folder).unwrap();
-        remember_screen_mode(&folder, "windows", "2560x1416@60").unwrap();
-        assert!(!folder.join(SCREEN_MODE_FILE).exists());
-        assert_eq!(default_modes(&folder, "windows"), DEFAULT_MODES);
+        assert_eq!(default_modes(&folder), ["1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]);
+        remember_screen_mode(&folder, "windows", "1920x1080@240").unwrap();
+        assert!(folder.join(SCREEN_MODE_FILE).exists());
+        assert_eq!(default_modes(&folder), ["1920x1080@240", "1280x800@60", "1024x768@60", "640x480@60"]);
+        remember_screen_mode(&folder, "windows", "2560x1416@240").unwrap();
+        assert_eq!(
+            default_modes(&folder),
+            ["2560x1416@240", "1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]
+        );
     }
 
     #[test]

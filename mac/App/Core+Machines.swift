@@ -70,6 +70,40 @@ nonisolated extension Core {
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
     }
 
+    /// Turns sharing copied text with the machine in folder `id` on or off, in its machine.json; nil
+    /// when it worked, else the reason. The core passes no text while it is off.
+    static func setClipboard(machine id: String, on: Bool) -> String? {
+        guard let text = guesthouse_machine_set_clipboard(id, on) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
+    /// Turns the sound of the machine in folder `id` on or off, in its machine.json; nil when it
+    /// worked, else the reason. A running machine keeps its sound until it next starts.
+    static func setSound(machine id: String, on: Bool) -> String? {
+        guard let text = guesthouse_machine_set_sound(id, on) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
+    /// Turns starting the machine in folder `id` when Guesthouse opens at login on or off.
+    static func setStartWithPC(machine id: String, on: Bool) -> String? {
+        guard let text = guesthouse_machine_set_start_with_pc(id, on) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
+    /// Sets the way the Linux machine in folder `id` reaches the GPU, `pvg` or `kosm`, in its
+    /// machine.json; nil when it worked, else the reason. The guest follows from its next start.
+    static func setGuestGraphics(machine id: String, to way: String) -> String? {
+        guard let text = guesthouse_machine_set_guest_graphics(id, way) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
+    /// Whether sharing copied text with the machine in folder `id` is on.
+    static func clipboardShared(machine id: String) -> Bool { guesthouse_machine_clipboard_shared(id) }
+
     /// Changes a stopped machine's processors and memory; the problems that stopped it, if any.
     static func setHardware(machine id: String, cores: Int, memoryMB: Int) -> [String] {
         let request: [String: Int] = [
@@ -89,6 +123,14 @@ nonisolated extension Core {
     /// Moves the machine's graphics device (`guarded` or `qemu`); nil when it worked, else why.
     static func setGraphics(machine id: String, to graphics: String) -> String? {
         guard let text = guesthouse_machine_set_graphics(id, graphics) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
+    /// Grows the stopped machine's raw disk image to `sizeGB` GiB; nil when it worked, else why.
+    static func growDisk(machine id: String, toGB sizeGB: Int) -> String? {
+        guard sizeGB > 0 else { return "Choose a larger disk size." }
+        guard let text = guesthouse_machine_grow_disk(id, UInt64(sizeGB)) else { return "The core gave no answer." }
         defer { guesthouse_string_free(text) }
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
     }
@@ -136,7 +178,11 @@ nonisolated extension Core {
     @discardableResult
     static func setWantedScreen(machine id: String, _ wanted: WantedScreen) -> String? {
         guard let text = guesthouse_machine_set_wanted_screen(
-            id, UInt32(wanted.pixelsWidth), UInt32(wanted.pixelsHeight), UInt32(wanted.scalingPercent))
+            id,
+            UInt32(wanted.pixelsWidth),
+            UInt32(wanted.pixelsHeight),
+            UInt32(wanted.scalingPercent),
+            UInt32(wanted.refreshHz))
         else { return "The core gave no answer." }
         defer { guesthouse_string_free(text) }
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error

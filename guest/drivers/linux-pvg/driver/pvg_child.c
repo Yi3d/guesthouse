@@ -30,6 +30,7 @@
  */
 
 #include <linux/jiffies.h>
+#include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
@@ -52,6 +53,23 @@
 /* The most jobs a ring has in flight; a sender then waits for room. */
 #define PVG_CHILD_MAX_JOBS	512
 
+/*
+ * room_read=1: a sender that finds no room reads a register before it
+ * sleeps, and again each time it wakes with no job ended. The device's
+ * read positions reach the guest's copy of its root page at every register
+ * read, and else only with a stamp's interrupt: a ring full by its bytes
+ * then has room the guest does not see until the command before has its
+ * stamp. The register is the first ring's read position, which reads as it
+ * is and changes nothing. One read in PVG_ROOM_READ_NS is enough for every
+ * ring, and a sender that read sleeps for PVG_ROOM_READ_SLEEP_US, not
+ * pvg_recheck(). Off by default; it may be turned while the driver runs.
+ */
+bool pvg_room_read;
+module_param_named(room_read, pvg_room_read, bool, 0644);
+MODULE_PARM_DESC(room_read, "A sender waiting for room in a task's ring reads a register for the device's read position, at most every 150 us (default off)");
+#define PVG_ROOM_READ_NS	(150 * NSEC_PER_USEC)
+#define PVG_ROOM_READ_SLEEP_US	200
+
 struct pvg_child {
 	u32 id;
 	spinlock_t lock;		/* the fields below; also taken in the interrupt */
@@ -69,6 +87,7 @@ struct pvg_child {
 	struct list_head link;		/* among the device's rings */
 	u64 refused;			/* for debugfs */
 	u64 queued;
+	bool full;			/* child-full noted, until a command goes in */
 };
 
 static bool pvg_child_look(struct pvg_device *pvg, struct pvg_child *child, bool late);
@@ -170,6 +189,43 @@ static struct pvg_job *pvg_child_job_at(struct pvg_child *child, u32 at)
 	return NULL;
 }
 
+/* At most this many of a refused command's words go into its line. */
+#define PVG_REFUSED_WORDS	16
+
+/*
+ * Says what the refused command was, E41 after E31: its number, length and
+ * sender from the job, and its first words from the ring, as the driver
+ * wrote them. Its bytes are the ring's to write over once the device has
+ * read past them, and a refusal can come after that: then the line says
+ * the words are gone rather than print others. Submit 0 of task 0 is a
+ * command of the driver's own. Under the ring's lock.
+ */
+static void pvg_child_say_refused(struct pvg_device *pvg, struct pvg_child *child,
+				  struct pvg_job *job, u32 at)
+{
+	char words[PVG_REFUSED_WORDS * 9 + 1] = "";
+	unsigned int count, i, len = 0;
+	u32 first = (job->start % RUXNPVG_CHILD_BYTES) / 4;
+	bool kept;
+
+	/* The next lap reaches the job's first byte at start + the ring's length. */
+	kept = child->written - job->start <= RUXNPVG_CHILD_BYTES &&
+	       le32_to_cpu(child->mem[(first + 2) % PVG_CHILD_WORDS]) == job->stamp;
+	count = min_t(u32, (job->length - RUXNPVG_COMMAND_HEADER_BYTES) / 4,
+		      PVG_REFUSED_WORDS);
+	for (i = 0; kept && i < count; i++)
+		len += scnprintf(words + len, sizeof(words) - len, " %08x",
+				 le32_to_cpu(child->mem[(first + 3 + i) % PVG_CHILD_WORDS]));
+	pvg_report(pvg, job->task, PVG_REFUSED_COMMAND, job->number, job->length,
+		   job->submit,
+		   "ring %u at %#x: command %u of %u bytes, stamp %u, submit %llu of task %u (thread %s %d)%s%s\n",
+		   child->id, at, job->number, job->length, job->stamp, job->submit, job->task,
+		   job->comm[0] ? job->comm : "-", job->pid,
+		   !kept ? ": its words are written over" :
+		   count ? ": its first words" : ": no words",
+		   words);
+}
+
 /*
  * Looks at the ring: has the device skip a refused command after marking its
  * job, then ends every job whose stamp has come. Under the ring's lock.
@@ -203,9 +259,11 @@ static bool pvg_child_look(struct pvg_device *pvg, struct pvg_child *child, bool
 			}
 			child->resumed_at = at;
 			child->refused++;
-			dev_err(&pvg->pdev->dev,
-				"the device refused the command at %#x of ring %u%s\n",
-				at, child->id, job ? "" : ", which is no command in flight");
+			pvg_report(pvg, 0, PVG_CHILD_REFUSED, at, child->id, !job,
+				   "the device refused the command at %#x of ring %u%s\n",
+				   at, child->id, job ? "" : ", which is no command in flight");
+			if (job)
+				pvg_child_say_refused(pvg, child, job, at);
 			/*
 			 * As on the first ring: the device has read past the
 			 * command it refused, and a resume has it hand over
@@ -294,7 +352,7 @@ int pvg_child_queue(struct pvg_device *pvg, struct pvg_child *child, u32 number,
 	unsigned int i;
 	u32 at, stamp;
 
-	if (words > RUXNPVG_RING_MAX_WORDS)
+	if (words > PVG_RING_MAX_WORDS)
 		return -EINVAL;
 
 	spin_lock_irqsave(&child->lock, flags);
@@ -310,14 +368,21 @@ int pvg_child_queue(struct pvg_device *pvg, struct pvg_child *child, u32 number,
 			atomic64_inc(&pvg->child_full_jobs);
 		else
 			atomic64_inc(&pvg->child_full_bytes);
+		/* Once until the ring takes a command again: a sender waits for room. */
+		if (!child->full)
+			pvg_event(pvg, 0, PVG_CHILD_FULL, child->id,
+				  child->job_count >= PVG_CHILD_MAX_JOBS, child->job_count);
+		child->full = true;
 		spin_unlock_irqrestore(&child->lock, flags);
 		return -EAGAIN;
 	}
+	child->full = false;
 
 	stamp = ++child->last_stamp;
 	job->stamp = stamp;
 	job->start = child->written;
 	job->length = length;
+	job->number = number;
 	job->refused = false;
 	job->result = -EINPROGRESS;
 	list_add_tail(&job->link, &child->jobs);
@@ -396,6 +461,24 @@ static int pvg_child_wait(struct pvg_device *pvg, struct pvg_child *child,
 }
 
 /*
+ * room_read: whether a register is to be read now, at most once in
+ * PVG_ROOM_READ_NS among all senders. The one that may, reads.
+ */
+static bool pvg_room_read_now(struct pvg_device *pvg)
+{
+	u64 now = ktime_get_ns();
+	s64 last = atomic64_read(&pvg->room_read_at);
+
+	if (now - (u64)last < PVG_ROOM_READ_NS)
+		return false;
+	if (atomic64_cmpxchg(&pvg->room_read_at, last, now) != last)
+		return false;
+	pvg_read(pvg, RUXNPVG_REG_RING_READ);
+	atomic64_inc(&pvg->room_reads);
+	return true;
+}
+
+/*
  * Sleeps until the ring has room for a command, as pvg_child_wait() does
  * for a job. Returns 0, -ETIMEDOUT or -ERESTARTSYS.
  */
@@ -403,22 +486,55 @@ int pvg_child_wait_room(struct pvg_device *pvg, struct pvg_child *child,
 			unsigned long deadline, bool interruptible)
 {
 	int ends = atomic_read(&pvg->child_ends);
+	ktime_t sleep = pvg_recheck();
 	long ret;
 
 	if (time_after_eq(jiffies, deadline))
 		return -ETIMEDOUT;
 	/* Room comes when a job ends, and a look that ends one wakes the waiters. */
 	pvg_child_retire(pvg, child, false);
+	if (READ_ONCE(pvg_room_read)) {
+		/*
+		 * A fresh read position may be room already: the caller
+		 * looks again at once. Else a short sleep, and a read after.
+		 */
+		if (pvg_room_read_now(pvg))
+			return 0;
+		sleep = us_to_ktime(PVG_ROOM_READ_SLEEP_US);
+	}
 	if (interruptible) {
 		ret = wait_event_interruptible_hrtimeout(pvg->child_wait,
-				atomic_read(&pvg->child_ends) != ends, pvg_recheck());
+				atomic_read(&pvg->child_ends) != ends, sleep);
 		if (ret == -ERESTARTSYS)
 			return ret;
 	} else {
 		wait_event_hrtimeout(pvg->child_wait,
-				     atomic_read(&pvg->child_ends) != ends, pvg_recheck());
+				     atomic_read(&pvg->child_ends) != ends, sleep);
 	}
 	return 0;
+}
+
+/*
+ * Sleeps until a job the caller has put into the ring has its stamp, up to
+ * the deadline in jiffies; one that does not come is taken back from the
+ * ring and said as E35. Returns the job's result, 0, -EIO if the device
+ * refused it, or -ETIMEDOUT. The job is the caller's again after.
+ */
+int pvg_child_wait_job(struct pvg_device *pvg, struct pvg_child *child,
+		       struct pvg_job *job, unsigned long deadline)
+{
+	int ret = pvg_child_wait(pvg, child, job, deadline, false);
+
+	if (ret == -ETIMEDOUT && !pvg_job_ended(job)) {
+		pvg_child_drop(child, job);
+		/* It may have ended while it was taken back. */
+		if (job->result != -ETIMEDOUT)
+			ret = job->result;
+	}
+	if (ret == -ETIMEDOUT)
+		pvg_report(pvg, 0, PVG_CHILD_TIMEOUT, child->id, job->number, 0,
+			   "command %u on ring %u not stamped in time\n", job->number, child->id);
+	return ret;
 }
 
 /*
@@ -443,14 +559,7 @@ int pvg_child_send(struct pvg_device *pvg, struct pvg_child *child, u32 number,
 	}
 	if (ret)
 		return ret;
-	ret = pvg_child_wait(pvg, child, &job, deadline, false);
-	if (ret == -ETIMEDOUT && !pvg_job_ended(&job)) {
-		pvg_child_drop(child, &job);
-		/* It may have ended while it was taken back. */
-		if (job.result != -ETIMEDOUT)
-			ret = job.result;
-	}
-	return ret;
+	return pvg_child_wait_job(pvg, child, &job, deadline);
 }
 
 /* Returns once whoever looks at the ring now is done. */
@@ -477,6 +586,23 @@ void pvg_child_abandon_jobs(struct pvg_child *child)
 		smp_store_release(&job->result, -ETIMEDOUT);
 	}
 	spin_unlock_irq(&child->lock);
+}
+
+u32 pvg_child_id(struct pvg_child *child)
+{
+	return child->id;
+}
+
+/* For debugfs' tasks: the ring's id, its bytes the device has not read, its jobs in flight. */
+void pvg_child_state(struct pvg_child *child, u32 *id, u32 *bytes, u32 *jobs)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&child->lock, flags);
+	*id = child->id;
+	*bytes = child->written - le32_to_cpu(READ_ONCE(child->descriptor[RUXNPVG_CHILD_READ]));
+	*jobs = child->job_count;
+	spin_unlock_irqrestore(&child->lock, flags);
 }
 
 void pvg_child_counts(struct pvg_device *pvg, unsigned int *rings, u64 *queued,
@@ -564,9 +690,10 @@ struct pvg_child *pvg_child_create(struct pvg_device *pvg)
 	}
 	if (ret || !(le32_to_cpu(READ_ONCE(child->descriptor[RUXNPVG_CHILD_CELL])) &
 		     RUXNPVG_CHILD_DEFINED)) {
-		dev_warn(&pvg->pdev->dev, "ring %u not defined: %d, descriptor %#x\n",
-			 child->id, ret,
-			 le32_to_cpu(READ_ONCE(child->descriptor[RUXNPVG_CHILD_CELL])));
+		u32 cell = le32_to_cpu(READ_ONCE(child->descriptor[RUXNPVG_CHILD_CELL]));
+
+		pvg_report(pvg, 0, PVG_CHILD_NOT_MADE, child->id, ret, cell,
+			   "ring %u not defined: %d, descriptor %#x\n", child->id, ret, cell);
 		goto err;
 	}
 	spin_lock_irq(&pvg->children_lock);
@@ -593,17 +720,17 @@ void pvg_child_destroy(struct pvg_device *pvg, struct pvg_child *child,
 	list_del_init(&child->link);
 	spin_unlock_irq(&pvg->children_lock);
 	if (keep) {
-		dev_err(&pvg->pdev->dev,
-			"ring %u given up with work in flight. Its memory is left to the device\n",
-			child->id);
+		pvg_report(pvg, 0, PVG_CHILD_GIVEN_UP, child->id, 0, 0,
+			   "ring %u given up with work in flight. Its memory is left to the device\n",
+			   child->id);
 		pvg_child_free(pvg, child, true);
 		return;
 	}
 	if (device_there)
 		ret = pvg_ring_send(pvg, RUXNPVG_CMD_CHILD_DELETE, &child->id, 1);
 	if (ret)
-		dev_err(&pvg->pdev->dev,
-			"ring %u not deleted: %d. Its memory is left to the device\n",
-			child->id, ret);
+		pvg_report(pvg, 0, PVG_CHILD_NOT_DELETED, child->id, ret, 0,
+			   "ring %u not deleted: %d. Its memory is left to the device\n",
+			   child->id, ret);
 	pvg_child_free(pvg, child, ret != 0);
 }

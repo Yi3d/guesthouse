@@ -1,10 +1,13 @@
 # Releases the Windows host, on Windows, from a clean checkout of main whose windows\version.txt
 # has been raised to the new version:
-#   powershell -ExecutionPolicy Bypass -File scripts\windows-release.ps1 [-DryRun]
+#   powershell -ExecutionPolicy Bypass -File scripts\windows-release.ps1 [-DryRun] [-DisplayDriver FOLDER]
 # 1. checks the tree is clean, and that neither the tag windows-vVERSION nor the installer of this
 #    version is published yet, as a published file never changes;
 # 2. builds the app, then the installer with scripts\windows-setup.ps1, into
-#    target\windows-release\VERSION\, and checks the installer against its .sha256;
+#    target\windows-release\VERSION\, and checks the installer against its .sha256. A release always
+#    carries the display driver a Windows guest's screen comes from: -DisplayDriver FOLDER names a
+#    build of it (GuesthouseDisplay.dll and .inf), and without that it is built here, which needs a
+#    Visual Studio with the WDK, as the runner has;
 # 3. writes guesthouse-windows-latest.json beside them, which the app reads to offer the update, and
 #    signs it with the release key from GUESTHOUSE_RELEASE_KEY (the key's private half, in hex),
 #    which the app checks against the public halves built into it before it offers anything;
@@ -19,10 +22,11 @@
 #    installer back to check it.
 # -DryRun does 1 to 3 and publishes nothing; without the key it leaves the latest file unsigned, which
 # no app takes. RELEASING.md says what comes before and after.
-# -BuildOnly is -DryRun for release-windows.yml, which runs from the tag once it's pushed: the tag being
-# on GitHub already is what it expects, so only that check is left out.
+# -BuildOnly is -DryRun for a tag that's pushed already, by the Release workflow or for
+# release-windows.yml: the tag being on GitHub is what it expects, so only that check is left out. It
+# still wants the key; with -DryRun as well it builds without it, and the latest file is signed after.
 # It needs git, cargo, gh and cf on PATH, each signed in.
-param([switch]$DryRun, [switch]$BuildOnly)
+param([switch]$DryRun, [switch]$BuildOnly, [string]$DisplayDriver = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 Set-Location $root
@@ -73,8 +77,17 @@ if (Test-Published $installer) { throw "$base/$installer is published already, a
 $out = Join-Path $root "target\windows-release\$version"
 New-Item -ItemType Directory -Force $out | Out-Null
 Invoke-Native 'the app build' { cargo build --release --locked -p guesthouse-app-windows }
+# A release always has the display driver: the build named, or one made here. Each is written out,
+# as Windows PowerShell hands a splatted '-BuildDisplayDriver' to powershell.exe in a form -File
+# can't bind ("the value of argument "name" is not valid").
+$setupScript = Join-Path $PSScriptRoot 'windows-setup.ps1'
+$driverFolder = $DisplayDriver
 Invoke-Native 'the installer build' {
-    powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'windows-setup.ps1') -Version $version -Out $out
+    if ($driverFolder) {
+        powershell -NoProfile -ExecutionPolicy Bypass -File $setupScript -Version $version -Out $out -DisplayDriver $driverFolder
+    } else {
+        powershell -NoProfile -ExecutionPolicy Bypass -File $setupScript -Version $version -Out $out -BuildDisplayDriver
+    }
 }
 $setup = Join-Path $out $installer
 $sums = "$setup.sha256"

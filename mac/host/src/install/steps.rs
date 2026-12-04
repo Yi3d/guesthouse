@@ -9,9 +9,11 @@
 
 use super::fetch::{self, FetchError, Outcome, Request, Transport};
 use super::plan::{Guest, Step, space_needed_after_installer_gb};
+use super::remote_access::RemoteAccess;
 use super::runner::{Ended, Progress, Report, StepError, Steps};
 use super::state::{InstallInfo, Source, StepStatus};
-use super::{debian, driver, fedora, password, ubuntu, windows};
+use super::{debian, driver, fedora, password, ubuntu, virtio_win, windows};
+use crate::driver_update::{self, windows_task};
 use crate::store::MACHINE_FILE;
 use guesthouse_basics::json_file::write_json;
 use std::fs::{self, File};
@@ -43,6 +45,9 @@ pub trait MachineControl {
     fn press_key(&mut self, id: &str, qcode: &str) -> Result<(), String>;
     /// The bytes the machine's disk has written since it started, when the machine can say.
     fn disk_written(&mut self, id: &str) -> Option<u64>;
+    /// The bytes the machine has read from its installer disc since it started, when the machine
+    /// can say.
+    fn disc_read(&mut self, id: &str) -> Option<u64>;
     fn now_ms(&mut self) -> u64;
     fn sleep_ms(&mut self, ms: u64);
 }
@@ -55,6 +60,8 @@ pub struct Setup {
     pub disk_gb: u64,
     /// The Mac user's short name, for the guest's account.
     pub mac_user: String,
+    /// Optional custom account name; when `None`, derived from `mac_user`.
+    pub account: Option<String>,
     /// Where downloads are kept.
     pub downloads: PathBuf,
     /// A folder of the driver's files to use instead of the published package (the lab's). It
@@ -70,6 +77,8 @@ pub struct Setup {
     pub firmware_dirs: Vec<PathBuf>,
     /// The desktop a Linux machine gets.
     pub desktop: crate::install::ubuntu::Desktop,
+    /// Remote Desktop / SSH options to enable during install.
+    pub remote_access: RemoteAccess,
 }
 
 mod linux;
@@ -283,6 +292,18 @@ impl RealSteps<'_> {
         if self.setup.guest == Guest::Windows && self.lab_folder(driver::SCRIPT).is_none() {
             driver::fetch_package(self.transport, &self.setup.downloads).map_err(from_fetch)?;
         }
+        // Best-effort fetch of the WHQL-signed VirtIO drivers for Windows 11 ARM64: without the
+        // network's the guest has no network, without the serial ports' no clipboard.
+        if self.setup.guest == Guest::Windows {
+            for virtio in virtio_win::DRIVERS {
+                if let Err(err) = virtio.fetch(self.transport, &self.setup.downloads) {
+                    eprintln!(
+                        "guesthouse-install: windows {} driver skipped: {}",
+                        virtio.purpose, err.message
+                    );
+                }
+            }
+        }
         // A Linux guest can be opened without it, so a package that is not there is said at the
         // driver step, where that is offered.
         if let Some(package) = linux::package_of(self.setup.guest)
@@ -333,7 +354,12 @@ impl RealSteps<'_> {
         let answers = folder.join("answers");
         let _ = fs::remove_dir_all(&answers);
         fs::create_dir_all(&answers).map_err(|e| StepError::new(e.to_string()))?;
-        let account = windows::account_name(&self.setup.mac_user);
+        let account = self
+            .setup
+            .account
+            .clone()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| windows::account_name(&self.setup.mac_user));
         let secret = self.setup.password.clone().ok_or_else(|| {
             StepError::coded(
                 "password_missing",
@@ -371,24 +397,43 @@ impl RealSteps<'_> {
                         )
                     })?;
                 let mut files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
-                // The first logon's script, the first start's display/ready script, and the
-                // pre-allocated status file go on the stick beside the driver's files.
+                for virtio in virtio_win::DRIVERS {
+                    files.extend(virtio.kept_files(&self.setup.downloads).unwrap_or_default());
+                }
+                // The first logon's script, the first start's display/ready script, the
+                // start-time task's script and the pre-allocated status file go on the stick
+                // beside the driver's files.
                 let first_logon = folder.join(windows::FIRST_LOGON_FILE);
                 let first_start = folder.join(windows::FIRST_START_FILE);
+                let start_task = folder.join(windows_task::START_TASK_FILE);
                 let status_file = folder.join(windows::STATUS_FILE);
-                fs::write(&first_logon, windows::first_logon_script())
+                fs::write(&first_logon, windows::first_logon_script_with(self.setup.remote_access))
                     .map_err(|e| StepError::new(format!("Cannot write the first logon's script: {e}")))?;
                 fs::write(&first_start, windows::first_start_script())
                     .map_err(|e| StepError::new(format!("Cannot write the first start's script: {e}")))?;
+                fs::write(&start_task, windows_task::start_task_script())
+                    .map_err(|e| StepError::new(format!("Cannot write the start-time task's script: {e}")))?;
                 fs::write(&status_file, vec![0u8; windows::STATUS_BYTES])
                     .map_err(|e| StepError::new(format!("Cannot write the status file: {e}")))?;
                 files.push(first_logon.clone());
                 files.push(first_start.clone());
+                files.push(start_task.clone());
                 files.push(status_file.clone());
+                // The clipboard's helper and its entries, which the first logon runs from the stick.
+                let mut helper = Vec::new();
+                for (name, text) in windows::clipboard_files() {
+                    let path = folder.join(name);
+                    fs::write(&path, text)
+                        .map_err(|e| StepError::new(format!("Cannot write the clipboard's helper: {e}")))?;
+                    helper.push(path);
+                }
+                files.extend(helper.iter().cloned());
                 let made = self.control.make_stick(&folder.join("stick.img"), &files);
-                let _ = fs::remove_file(&first_logon);
-                let _ = fs::remove_file(&first_start);
-                let _ = fs::remove_file(&status_file);
+                for written in
+                    [&first_logon, &first_start, &start_task, &status_file].into_iter().chain(&helper)
+                {
+                    let _ = fs::remove_file(written);
+                }
                 made.map_err(|m| StepError::coded("stick", m))?;
                 set_keys(&folder, &[("stick", Some("stick.img"))])?;
                 "GPUPV_SETUP"
@@ -597,9 +642,11 @@ impl RealSteps<'_> {
                 }
                 // The guest restarts itself after the driver; its next start says it came up.
                 let heard = self.wait_for(FIRST_START_MAX_MS, FIRST_START_MAX_MS, 0, progress, |text| {
-                    text.contains(windows::marker::FIRST_START).then_some(Ok(()))
+                    text.contains(windows::marker::FIRST_START).then(|| Ok(text.to_owned()))
                 })?;
-                if heard.is_some() {
+                if let Some(said) = heard {
+                    // Its driver's version and its start-time task, as it reported them.
+                    driver_update::note_install(&folder, &said);
                     let _ = fs::remove_file(folder.join("stick.img"));
                     Ok(Ended::Done)
                 } else {

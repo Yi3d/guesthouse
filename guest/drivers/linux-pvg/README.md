@@ -13,8 +13,10 @@ This is the Linux guest's driver for the Mac host's graphics device, and the pac
 | Path | What | Licence |
 |---|---|---|
 | `driver/` | The kernel module `pvg`: the PCI device and its rings, a display through KMS, buffer objects, the device's tasks and objects, submits with fences and sync objects, and the surface mapper | GPL-2.0, as a Linux kernel module |
-| `driver/ruxnpvg_proto.h` | The device's numbers, shared with the Windows driver | MIT |
+| `driver/ruxnpvg_proto.h` | The device's numbers and the task's layout as this driver uses them. The Windows driver keeps its own in `../windows-pvg/ruxnwddm/pvg.h` and lays a task out differently, so the two are not shared | MIT |
 | `uapi/pvg_drm.h` | What a program includes to reach the driver. Our Vulkan driver's bridge in Mesa builds against it | MIT |
+| `driver/pvg_kosm*.c`, `driver/pvg_kosm.h` | Kosmodrom, the second way to the Mac's GPU (below) | GPL-2.0 |
+| `driver/kosm_protocol.h`, `uapi/kosm_drm.h` | Kosmodrom's records and its calls for programs. Both are copies of Mesa's `src/kosmickrisp/bridge/remote/` files of the same names, byte for byte | MIT |
 | `package/` | The Ubuntu package: DKMS, our Mesa's place beside Ubuntu's, the desktops, `install.sh`, and the scripts that make it | GPL-2.0-or-later, apart from `build-mesa.sh`, `vm-mesa.sh` and `drirc/` (MIT) |
 
 Each file's SPDX line says its licence, and [LICENSE](LICENSE) says it per folder.
@@ -33,6 +35,93 @@ It only does anything in a Mac host's guest, where the device is. The CI job in 
 
 In a guest the package does it with DKMS instead, which builds the module again for every kernel Ubuntu installs, so a kernel update needs nothing from Guesthouse. `package/dkms/dkms.conf` is that setup; the sources go in `/usr/src/pvg-VERSION` with `driver/` and `uapi/` side by side, as here.
 
+## What the driver says of itself
+
+The module has a folder in debugfs, `/sys/kernel/debug/pvg/0000:00:05.0/` (the device's PCI address), readable by root. Beside `counts`, what the interrupt handler has seen, and the instruments for tests (`poke`, `test_fence`, `irq_skip`, `irq_log`), three files are for reading a running guest, by a person or a script. They are plain text with stable names; a value is a number without a unit (bytes, milliseconds as the name says) or one word, so a line splits on spaces. A time is the kernel log's clock in seconds, as `dmesg` shows it, so the three lie beside the log. A name gets new keys or columns at the end only.
+
+`info` is one `name: value` a line: the package's `version` and `source`, the start of a SHA-256 of the sources the module was built from, which tells one build from another; the interface's version for programs (`uapi`), the device's protocol as the driver asks for it and as the device answers; the fixed limits (`objects_per_task`, `resources_per_submit`, `buffers_per_submit`, `queued_per_task`, `bo_bytes`, `task_bytes`, the rings' bytes and ids and more); the module's settings that change how tasks run (`child_rings`, `exec`); how many `events` there were and how many are kept; and the device's state: `mapper`, `display`, `kms`, `firmware`, the `scanout` path, its `modes`, the host's `preferred` mode, the mode `shown`, whether the `connector` is `there` or `gone`, `tasks`, surfaces mapped and held, submits and those refused, how many of them named more than 256 resources (`submits_long`) and the most one named (`resources_most`).
+
+`tasks` has a head line naming the columns, then a line for each task, which is a file of the device that has used it:
+
+| Column | What |
+|---|---|
+| `task` | the task's id on the device |
+| `pid`, `comm` | the process that made it, its name as one word |
+| `age_ms` | since it was made |
+| `objects`, `objects_most`, `objects_of` | object numbers in use, the most ever in use at once, of how many there are: the module's `objects=` when the file was opened, 16384, 32768 (the default) or 65536. `/sys/module/pvg/parameters/objects` may be written while the driver runs, for files opened afterwards |
+| `surfaces` | of the objects, those that name a surface |
+| `bos`, `bo_bytes` | buffer objects that lie in the task, and their bytes |
+| `stale` | places of buffer objects the device did not say it unmapped, kept until the task ends |
+| `ring`, `ring_bytes`, `ring_jobs` | its own ring's id (0: it sends through the first ring), the bytes in it the device has not read, the commands in flight |
+| `queued`, `held` | its submits in flight or not yet reaped, and those held back for fences going in |
+| `submits`, `refused` | submits taken, and submits refused by the driver or the device |
+| `last`, `last_at` | the name of the last refusal or fault noted for the task, as in `events`, and its time; `-` for none |
+| `state` | `on`, `gone` (its file is ending), `given-up` (its work did not end) or `lost` (the device would not let it go) |
+
+`events` has a head line, then the last 512 notable things, oldest first: `seq time pid comm task code name a b c`. `seq` counts every event from the driver's start, so a gap at the front says how many were let go. `pid` and `comm` are the process it happened in (`0 -` in the interrupt handler; a worker of the kernel's has its own name); `task` is the task's id, 0 for none. `code` is `E` and two digits and `name` its word, both stable; `a`, `b` and `c` are numbers whose meaning the code says. The codes are in `driver/pvg_events.h` with a line each: every refusal and fault the driver has a reason for (a submit refused by the device or the driver and why, a task's object numbers all in use, a ring full, a wait that timed out, a fault the device reported, a refusal of the surface mapper), a task made and gone, a mode set. Not every submit or flip. A fault's line in the kernel's log carries the same code and name, `pvg 0000:00:05.0: E16 objects-full: task 3 (vkcube 1234): ...`, written by the same call, so `journalctl -k | grep ' E16 '` finds what `events` has. A code that can come in a storm goes to the log as the kernel's ratelimit lets it, and its event with it.
+
+```sh
+sudo cat /sys/kernel/debug/pvg/*/tasks
+sudo awk '$7 == "objects-full"' /sys/kernel/debug/pvg/*/events
+```
+
+## Flips and adaptive sync
+
+The device has no vblank: it shows a frame when it is told of one and then says so. Four module parameters decide when a page flip's event goes out; `modinfo pvg` lists them, and all but `vrr` can be written in `/sys/module/pvg/parameters/` while the driver runs.
+
+| Parameter | Default | What |
+|---|---|---|
+| `flip` | `2` | `0` the vblank timer alone, `1` the device's word that the frame is shown, `2` that word and then the timer's next tick. With `2` a frame counts as taken at the first tick after the device was told of it, so a word that comes after that tick ends the flip at once |
+| `flip_grace_us` | `1500` | With `flip=2`, a commit at most this many microseconds (and a quarter period) after a tick no flip has used is taken at that tick. `0` turns it off |
+| `vrr` | `1` | The connector offers adaptive sync (`vrr_capable`). While the compositor sets `VRR_ENABLED` on the CRTC a flip ends at the device's word, never sooner than one frame time of the mode after the last one. Read once, at load: `pvg.vrr=0` on the kernel's command line turns it off (the initramfs loads the driver, so a line in `/etc/modprobe.d` needs the initramfs made again) |
+| `vrr_floor` | `1` | With adaptive sync, a flip that comes sooner than one frame time after the last is held to exactly that time and its event stamped with it. `0` holds it to the timer's next tick instead |
+
+Nothing changes until a compositor turns adaptive sync on. KDE Plasma does so for a program in full screen when System Settings, Display, Adaptive sync is Automatic, and for everything when it is Always; `guesthouse-plasma` writes Never for a new account, so there it is that setting's choice. GNOME does only with its experimental `variable-refresh-rate` feature. The `flips:` and `flips.vrr:` lines of debugfs' `counts` say how flips ended.
+
+## Kosmodrom
+
+Kosmodrom is a second way for Vulkan to reach the Mac's GPU, beside the device's own. A program's KosmicKrisp, built with Mesa's `-Dkosmickrisp-bridge=kosm`, writes its work as records into memory it shares with the Mac's graphics process, which replays them on Metal; Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md` describes them. The display, the desktop and every other program stay on the device.
+
+The driver takes its part when the device has it: QEMU's `pvg-fwd` gives the function BAR 4 and a third interrupt when the graphics process offers Kosmodrom, which it does when `libkosm_host.dylib` lies beside it. At probe the driver hands the process two pages and waits up to two seconds for its answer; a process of another major version of the protocol, or none, leaves the driver as it was. The calls in `uapi/kosm_drm.h` then give a program a context, regions of contiguous memory (from CMA, so a guest that uses Kosmodrom wants `cma=` on its kernel's command line), waits and fences. The module's `kosm=0` turns it off, and debugfs' `kosm` says whether it is up and counts what it did. The function's sysfs file `kosm` (`/sys/bus/pci/drivers/pvg/*/kosm`), which anyone may read, says `up` while a program can use it, `gone` once the graphics process has gone (until the next boot) and `off` otherwise; the package's `guesthouse-kosm` reads it.
+
+### Which programs use it
+
+`/etc/guesthouse/graphics.conf` (from `pvg-mesa`) says which programs use it:
+
+```
+default = pvg
+kwin_wayland = kosm
+vkcube = kosm
+/home/*/.local/share/Steam/* = pvg
+```
+
+`default` is for every program no line names; `NAME` is a program's file name and `/PATH` its path (both as shell patterns); the first line that names a program wins. `default = kosm` puts the desktop (KWin, Xwayland) on Kosmodrom too. The Vulkan driver file in the loader's folders, `/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json`, names no driver but `/usr/lib/pvg-mesa/libvulkan_route.so`, which at a program's first Vulkan call reads the file, loads the chosen driver and gives the loader that driver's own entry points. Each program so sees one GPU, and Zink takes that one. It holds for programs with capabilities, whose loader ignores `VK_DRIVER_FILES` (KWin has `cap_sys_nice`), and for an x86-64 program under FEX, whose thunk runs the system's loader in the same process: the router names it by the program FEX runs, not by FEX. A Steam game runs so in Steam's container (pressure-vessel), whose `/etc` is the runtime's; the container shows this system's `/etc` at `/run/interpreter-host/etc`, and the router reads the file there when `/etc` has none, so a game follows it with no launch options (`cs2 = pvg` names Counter-Strike 2). A program sent to Kosmodrom while it is not up (the function's sysfs file `kosm` says other than `up`) or without `kosm-mesa` goes to the device. A new program follows a changed file at once; KWin and Xwayland at their next session. `GUESTHOUSE_GRAPHICS=pvg` or `kosm` overrides the file for one program (not for one with capabilities), and `GUESTHOUSE_GRAPHICS_DEBUG=1` prints the choice and why. The Mac app sets the `default` line at boot through QEMU's fw_cfg entry `opt/com.ruxn.guesthouse/graphics` (`pvg` or `kosm`; `guesthouse-graphics.service` runs `/usr/lib/pvg-mesa/graphics-from-mac` before anyone signs in); without the entry the file stays as it is.
+
+`guesthouse-kosm`, from `kosm-mesa`, starts one program on Kosmodrom whatever the file says:
+
+```sh
+guesthouse-kosm vkcube
+```
+
+In Steam, a game's launch options `guesthouse-kosm %command%` do the same. Kosmodrom's own Vulkan driver file is `/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json`, in none of the folders the Vulkan loader looks in. `guesthouse-kosm` reads the function's sysfs file `kosm`; when it says `up`, the program gets `VK_DRIVER_FILES` naming Kosmodrom's driver file alone, and sees one GPU, Kosmodrom's. When it says anything else (the graphics process has no `libkosm_host.dylib`, the module has `kosm=0`, the helper has gone), the program starts as it would without it, on the device. Setting `VK_DRIVER_FILES` to that file by hand does the same without the check: with no Kosmodrom up such a program finds no GPU. An x86-64 program under FEX, a Steam game among them, draws through FEX's Vulkan thunk, whose loader reads FEX's host environment; `guesthouse-kosm` sets `FEX_HOSTENV` to the same `VK_DRIVER_FILES`, which FEX takes over a `HostEnv` of an AppConfig, so a game whose AppConfig names the device's driver still goes to Kosmodrom.
+
+Kosmodrom's regions come from CMA, so `kosm-mesa` puts `cma=` on the kernel's command line, from the next boot on: 2816 MiB with 8 GiB of guest memory or more, a quarter of the memory with less. Counter-Strike 2 with the desktop on Kosmodrom holds about 2.1 GB of regions (of 64 MiB, which it keeps) and runs out with 2 GiB; with too little CMA a program's allocations fail as out of device memory. 2816 MiB is about the most there is: the kernel puts CMA below 4 GiB, and the Mac's guests have their memory from 1 GiB on. When CMA refuses a region for a moment, though it has room (pages that cannot move just then, under memory pressure), the driver tries again for up to two seconds. A program's regions end with the program, also when a child it forked without exec still has the device open. The kernel lends CMA to movable pages while no region needs it. On Fedora the boot entries are changed with `grubby` (and `/etc/kernel/cmdline` where there is one), on Debian and Ubuntu by `/etc/default/grub.d/90-kosm-mesa.cfg` and `update-grub`. A `cma=` that was there before is left as it is; removing the package takes away only its own. `/usr/lib/kosm-mesa/cma on` sizes it again after the guest's memory changed.
+
+## Two switches for heavy programs
+
+Two settings of the module change how a task's commands wait, for programs that make and drop many objects or name thousands of resources a submit, such as a game. Both are off by default, and each may be turned on or off while the driver runs:
+
+| Setting | What it does when on |
+|---|---|
+| `delete_nowait` | A destroyed object's DELETE goes into the task's ring and the call returns, instead of waiting under the task's lock for the task's work to end and for the DELETE's stamp. The object keeps its number until the stamp is there; the next destroy, a new object of the same number or the file's end lets go of it. `driver/pvg_delete.c` says how |
+| `room_read` | A sender that finds a task's ring full reads one of the device's registers, at most every 150 microseconds, so the guest sees how far the device has read. Without it the guest only learns that at a stamp's interrupt, so a ring full of long commands waits for the one before to end, not for the device to have read it |
+
+```sh
+echo 1 | sudo tee /sys/module/pvg/parameters/delete_nowait /sys/module/pvg/parameters/room_read
+```
+
+For every start, `options pvg delete_nowait=1 room_read=1` in a file under `/etc/modprobe.d/`. The `switches` line of debugfs' `counts` says whether they are on and what they did.
+
 ## Secure Boot
 
 The module isn't signed. The Mac app's machines have no Secure Boot (QEMU's firmware there has none), so Linux loads it and notes that it taints the kernel. With Secure Boot on, Ubuntu's kernel would refuse it until DKMS's own key is enrolled with `mokutil`, which needs someone at the firmware's screen.
@@ -45,7 +134,8 @@ The app fetches the package by its manifest from `files.ruxn.com/p/guesthouse-li
 |---|---|
 | `install.sh` | Installs the packages below with what they need from Ubuntu's archive, after checking each file against the manifest |
 | `pvg-dkms_V_all.deb` | The module's sources for DKMS, loaded at every start |
-| `pvg-mesa_V_arm64.deb` | Our Mesa in `/opt/pvg-mesa`, used on the pvg device only. Ubuntu's Mesa stays and serves everything else |
+| `pvg-mesa_V_arm64.deb` | Our Mesa in `/opt/pvg-mesa`, used on the pvg device only. Ubuntu's Mesa stays and serves everything else. Also `/etc/guesthouse/graphics.conf` and the library that sends each program's Vulkan to the device or Kosmodrom by it |
+| `kosm-mesa_V_arm64.deb` | Kosmodrom's Vulkan driver in `/opt/kosm-mesa`, for the programs `graphics.conf` sends there or started with `guesthouse-kosm`, and `cma=` on the kernel's command line (below) |
 | `guesthouse-desktop_V_all.deb` | weston on the pvg device at boot, at the scale and with the keyboard layout the app gives |
 | `guesthouse-gnome_V_all.deb`, `guesthouse-plasma_V_all.deb` | Ubuntu's GNOME or KDE Plasma in weston's place, when the install asked for one |
 | `guesthouse-linux-driver-latest.json` | `{"version": V, "files": [{"name": "guesthouse-linux-driver-V-FILE", "as": FILE, "sha256": HEX}], "signature": HEX}` |
@@ -54,7 +144,7 @@ The app takes the package only when the manifest carries the release key's signa
 
 `install.sh` runs as root, with the network. On the serial port it says exactly `guesthouse: driver installed`, or `guesthouse: driver failed CODE`, where CODE is `root`, `system`, `files`, `network`, `headers`, `packages`, `module` or `account` (its header says what each means). Its log is `/var/log/guesthouse/driver-install.log`.
 
-Each `.deb` has its copyright file in `/usr/share/doc/PACKAGE/copyright`. `pvg-mesa`'s carries Mesa's licence page and every licence text of Mesa's `licenses/` folder, from the commit it was built from.
+Each `.deb` has its copyright file in `/usr/share/doc/PACKAGE/copyright`. `pvg-mesa`'s and `kosm-mesa`'s carry Mesa's licence page and every licence text of Mesa's `licenses/` folder, from the commit each was built from.
 
 The version is in `package/version.txt`. In that project each file is published as `guesthouse-linux-driver-V-FILE`, once, and the manifest last; a new version is a new `version.txt`.
 
@@ -91,9 +181,9 @@ sh guest/drivers/linux-pvg/package/vm.sh $PWD stop
 sh guest/drivers/linux-pvg/package/make-package.sh $PWD target/linux-pvg/package-debian
 ```
 
-Its `install.sh` takes Debian 13 alone, its GNOME is Debian's (`gnome/control.debian`), and DKMS builds the module only for kernels from 7.0 on. The Mac app fetches it from a project of its own on the file site (`driver::LINUX_DEBIAN`), which nothing publishes yet.
+Its `install.sh` takes Debian 13 alone, its GNOME is Debian's (`gnome/control.debian`), and DKMS builds the module only for kernels from 7.0 on. The Mac app fetches it from a project of its own on the file site (`driver::LINUX_DEBIAN`), which `.github/workflows/linux-package.yml` publishes from a Debian 13 container, with trixie-backports added for the kernel headers.
 
-For a Fedora 45 guest (aarch64) the package is `.rpm` files, made the same way on Fedora's `Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2` (from dl.fedoraproject.org, checked against `Fedora-Cloud-45-1.4-aarch64-CHECKSUM`). When the VM is Fedora, `make-package.sh` makes the packages with `vm-rpms.sh` instead of `vm-debs.sh`: the same five, with the same files and scriptlets, in Fedora's places (`/usr/lib64/gbm`, `/etc/gdm/custom.conf`), with Requires from `*/control.fedora` and the libraries our Mesa links found by rpmbuild. QEMU's socket paths must stay under 104 bytes, so the VM folder is reached by a short link:
+For a Fedora 45 guest (aarch64) the package is `.rpm` files, made the same way on Fedora's `Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2` (from dl.fedoraproject.org, checked against `Fedora-Cloud-45-1.4-aarch64-CHECKSUM`). When the VM is Fedora, `make-package.sh` makes the packages with `vm-rpms.sh` instead of `vm-debs.sh`: the same six, with the same files and scriptlets, in Fedora's places (`/usr/lib64/gbm`, `/etc/gdm/custom.conf`), with Requires from `*/control.fedora` and the libraries our Mesa links found by rpmbuild. QEMU's socket paths must stay under 104 bytes, so the VM folder is reached by a short link:
 
 ```sh
 ln -sfn $PWD/target/linux-pvg/fedora/vm /tmp/ghfed
@@ -107,7 +197,9 @@ sh guest/drivers/linux-pvg/package/vm.sh $PWD stop
 
 Mesa is built with Fedora's GCC 16, which takes a `-Wnonnull` in Mesa's `src/air` for an error, so `make-package.sh` passes `-Wno-error=nonnull` there; it links no LLVM (mesa_clc is built with Fedora's LLVM 23). dkms brings `kernel-devel-matched` and with it Fedora's newest kernel, so DKMS builds the module for the running kernel and that one (7.2 and 7.3 were tried). dconf owns Fedora's `/etc/dconf/profile/user`, so `guesthouse-gnome` adds its database to that file instead of shipping one. The packages are unsigned: dnf installs them as local files (`install.sh` checks them against the manifest first), but plain `rpm -i` refuses them unless given `--nosignature`.
 
-Both fetch our Mesa at the commit `package/lib.sh` pins and wayland-protocols 1.50 at the sum Mesa's own wrap file names, and check both. `PVG_MESA_TREE` (and `PVG_MESA_COMMIT`) builds from a Mesa tree of your own instead. Nothing in the package is signed and it holds no key.
+The Mac app fetches it from a project of its own on the file site (`driver::LINUX_FEDORA`), which `.github/workflows/linux-package.yml` publishes from a `fedora:45` container with no VM: `build-here.sh` takes Fedora 45 and runs `vm-mesa.sh` and `vm-rpms.sh` as the VM does, with `PVG_HEADERS=kernel-devel`. It checks the module by having dnf install `pvg-dkms` and DKMS build it against `kernel-devel`'s newest tree. A container has no kernel in `/lib/modules`, so the check gives that tree the `build` link a kernel package would make.
+
+Both fetch our Mesa at the commit `package/lib.sh` pins, Kosmodrom's at the commit `mac/build-kosm-host.sh` pins (so that the guest's library and the Mac's `libkosm_host.dylib` are one commit's), and wayland-protocols 1.50 at the sum Mesa's own wrap file names, and check all three. `PVG_MESA_TREE` (and `PVG_MESA_COMMIT`) builds from a Mesa tree of your own instead, `PVG_KOSM_TREE` (and `PVG_KOSM_COMMIT`) Kosmodrom's. Nothing in the package is signed and it holds no key.
 
 ### Our Mesa
 

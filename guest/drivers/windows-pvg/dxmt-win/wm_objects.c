@@ -14,8 +14,60 @@ static obj_handle_t free_handles[MOST_OBJECTS];
 static unsigned free_handle_count;
 static ULONG64 objects_left_on_task;	// freed handles whose task object stays
 ULONG64 objects_destroyed;		// handles whose last reference went
+volatile LONG fresh_buffer_count;
 // The innermost autorelease pool of this thread, as Foundation keeps them.
 static _Thread_local obj_handle_t current_pool;
+
+struct deferred_destroy {
+	obj_handle_t h;
+	uint64_t stamp;
+};
+
+static struct deferred_destroy *deferred;
+static unsigned deferred_count, deferred_cap;
+
+bool wm_has_deferred_destroys(void)
+{
+	return deferred_count > 0;
+}
+
+bool wm_defer_destroy(obj_handle_t h)
+{
+	if (deferred_count == deferred_cap) {
+		unsigned cap = deferred_cap ? deferred_cap * 2 : 1024;
+		struct deferred_destroy *more = realloc(deferred, cap * sizeof(*more));
+
+		if (!more)
+			return false;
+		deferred = more;
+		deferred_cap = cap;
+	}
+	deferred[deferred_count].h = h;
+	deferred[deferred_count].stamp = wm_last_submitted_stamp();
+	deferred_count++;
+	return true;
+}
+
+void wm_retire_deferred(uint64_t up_to_stamp)
+{
+	unsigned keep = 0, i;
+
+	for (i = 0; i < deferred_count; i++) {
+		struct deferred_destroy item = deferred[i];
+		struct object *o = &objects[item.h];
+		bool non_res = o->kind == K_SAMPLER || o->kind == K_DEPTH_STENCIL ||
+			       o->kind == K_RENDER_PIPELINE || o->kind == K_COMPUTE_PIPELINE ||
+			       (o->kind == K_TEXTURE && o->u.texture.own_view);
+
+		if (item.stamp <= up_to_stamp &&
+		    (!non_res || !wm_in_flight_active() || up_to_stamp == UINT64_MAX)) {
+			wm_destroy_object(item.h);
+		} else {
+			deferred[keep++] = item;
+		}
+	}
+	deferred_count = keep;
+}
 
 unsigned wm_free_handle_count(void)
 {
@@ -28,7 +80,7 @@ static bool kept_kind(enum kind kind)
 	switch (kind) {
 	case K_BUFFER: case K_TEXTURE: case K_LIBRARY: case K_FUNCTION:
 	case K_RENDER_PIPELINE: case K_COMPUTE_PIPELINE: case K_DEPTH_STENCIL:
-	case K_SAMPLER: case K_SHADER:
+	case K_SAMPLER: case K_SHADER: case K_HEAP: case K_RESIDENCY_SET:
 		return true;
 	default:
 		return false;
@@ -38,8 +90,16 @@ static bool kept_kind(enum kind kind)
 obj_handle_t new_object(enum kind kind)
 {
 	obj_handle_t h;
+	bool retried = false;
 
+retry:
 	if (kept_kind(kind) && object_count - free_handle_count >= MOST_OBJECTS - HANDLES_KEPT_FOR_WORK) {
+		if (!retried && !wm_on_retire_thread() &&
+		    (wm_in_flight_active() || wm_has_deferred_destroys())) {
+			wm_drain_in_flight();
+			retried = true;
+			goto retry;
+		}
 		pvg_log("FAILED: out of object handles for kept objects (%u in use)",
 			object_count - free_handle_count);
 		return 0;
@@ -47,6 +107,12 @@ obj_handle_t new_object(enum kind kind)
 	if (free_handle_count) {
 		h = free_handles[--free_handle_count];
 	} else if (object_count == MOST_OBJECTS) {
+		if (!retried && !wm_on_retire_thread() &&
+		    (wm_in_flight_active() || wm_has_deferred_destroys())) {
+			wm_drain_in_flight();
+			retried = true;
+			goto retry;
+		}
 		pvg_log("FAILED: out of object handles");
 		return 0;
 	} else {
@@ -145,10 +211,28 @@ bool wm_destroy_task_object(uint32_t number)
 // An object's last reference has gone: what it holds goes, and its handle
 // is used again. Textures, views, states and pipelines leave the task;
 // buffers give their memory back; functions stay on the device, counted.
-static void destroy_object(obj_handle_t h)
+void wm_destroy_object(obj_handle_t h)
 {
 	struct object *o = &objects[h];
 	unsigned i;
+
+	if (wm_kosm_on &&
+	    (o->kind == K_COMMAND_BUFFER || o->kind == K_ENCODER ||
+	     ((o->kind == K_BUFFER || o->kind == K_TEXTURE || o->kind == K_HEAP ||
+	       o->kind == K_SAMPLER || o->kind == K_DEPTH_STENCIL ||
+	       o->kind == K_LIBRARY || o->kind == K_FUNCTION ||
+	       o->kind == K_COMPUTE_PIPELINE || o->kind == K_RENDER_PIPELINE ||
+	       o->kind == K_EVENT || o->kind == K_FENCE) &&
+	      o->u.kosm.subkind != WK_NONE))) {
+		obj_handle_t over = wm_kosm_destroy_object(h);
+
+		if (over)
+			release_locked(over);
+		o->kind = K_FREE;
+		free_handles[free_handle_count++] = h;
+		objects_destroyed++;
+		return;
+	}
 
 	switch (o->kind) {
 	case K_COMMAND_BUFFER:
@@ -210,12 +294,27 @@ static void destroy_object(obj_handle_t h)
 				wm_surface_release(o->u.texture.surface_handle);
 			break;
 		}
-		if (!o->u.texture.view && !o->u.texture.surface && wm_destroy_task_object(o->u.texture.number)) {
-			wm_give_back(&o->u.texture.memory);
-			// A depth-and-stencil texture's stencil half goes with it.
-			if (o->u.texture.stencil_number && wm_destroy_task_object(o->u.texture.stencil_number))
-				wm_give_back(&o->u.texture.stencil_memory);
-			break;
+		if (!o->u.texture.view && !o->u.texture.surface) {
+			if (o->u.texture.view_number)
+				wm_destroy_task_object(o->u.texture.view_number);
+			if (wm_destroy_task_object(o->u.texture.number)) {
+				if (o->u.texture.on_heap) {
+					obj_handle_t heap_h = o->u.texture.over;
+
+					o->u.texture.over = 0;
+					wm_heap_detach(heap_h, h);
+					if (o->u.texture.stencil_number && wm_destroy_task_object(o->u.texture.stencil_number))
+						wm_give_back(&o->u.texture.stencil_memory);
+					if (heap_h)
+						release_locked(heap_h);
+					break;
+				}
+				wm_give_back(&o->u.texture.memory);
+				// A depth-and-stencil texture's stencil half goes with it.
+				if (o->u.texture.stencil_number && wm_destroy_task_object(o->u.texture.stencil_number))
+					wm_give_back(&o->u.texture.stencil_memory);
+				break;
+			}
 		}
 		goto left;
 	case K_SAMPLER:
@@ -229,9 +328,19 @@ static void destroy_object(obj_handle_t h)
 			break;
 		goto left;
 	case K_BUFFER:
-		// A range of a chunk, whose object stays: the range is given
-		// back for the next buffer or texture.
-		wm_give_back(&o->u.buffer.memory);
+		if (InterlockedExchange(&o->u.buffer.fresh, 0) == 1)
+			InterlockedDecrement(&fresh_buffer_count);
+		// A range of a chunk, or suballocated on a K_HEAP.
+		if (o->u.buffer.over)
+			release_locked(o->u.buffer.over);
+		else
+			wm_give_back(&o->u.buffer.memory);
+		break;
+	case K_HEAP:
+		wm_heap_destroy(o);
+		break;
+	case K_RESIDENCY_SET:
+		wm_residency_destroy(o);
 		break;
 	case K_FUNCTION:
 	left:
@@ -247,12 +356,27 @@ static void destroy_object(obj_handle_t h)
 	objects_destroyed++;
 }
 
+static bool deferrable_kind(enum kind kind)
+{
+	switch (kind) {
+	case K_TEXTURE: case K_BUFFER: case K_SAMPLER: case K_DEPTH_STENCIL:
+	case K_RENDER_PIPELINE: case K_COMPUTE_PIPELINE: case K_HEAP:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static void release_locked(obj_handle_t h)
 {
 	if (!h || h >= object_count || objects[h].kind == K_FREE)
 		return;
-	if (--objects[h].references == 0)
-		destroy_object(h);
+	if (--objects[h].references == 0) {
+		if (!wm_on_retire_thread() && wm_in_flight_active() &&
+		    deferrable_kind(objects[h].kind) && wm_defer_destroy(h))
+			return;
+		wm_destroy_object(h);
+	}
 }
 
 // A command buffer holds what its commands name (wm_internal.h). Under

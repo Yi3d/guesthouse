@@ -60,7 +60,8 @@ impl Support {
             pvg_host: None,
             install: Default::default(),
             signed: false,
-            shutdown_timeout: Duration::from_millis(1500),
+            shutdown_timeout: Duration::from_millis(2500),
+            second_press_after: Duration::from_millis(1000),
             start_timeout: Duration::from_secs(10),
         }
     }
@@ -139,7 +140,12 @@ fn start_run_and_shut_down() {
     let run = support.run_folder("win");
     assert!(args.contains(&format!("unix:{},server,nowait", run.join("qmp.sock").display())));
     assert!(args.contains(&format!("unix:{},server,nowait", run.join("input.sock").display())));
-    assert!(args.last().unwrap().contains(r#""frame-export":"guesthouse.win""#));
+    assert!(args.iter().any(|arg| arg.contains(r#""frame-export":"guesthouse.win""#)));
+    // A Windows machine gets the clipboard's port in the run folder, last on the line.
+    let clipboard =
+        format!("socket,id=clipboard,path={},server=on,wait=off", run.join("clip.sock").display());
+    assert!(args.contains(&clipboard));
+    assert!(args.last().unwrap().starts_with("virtserialport,chardev=clipboard,"));
     assert!(run.join("machine.pid").exists());
 
     assert!(op(&agent, "shutdown", "win").ok);
@@ -227,6 +233,64 @@ fn a_guest_that_ignores_the_power_button_stalls_and_force_off_ends_it() {
     expect(&events, "slow", "stopping_stalled");
     assert!(op(&agent, "force_off", "slow").ok);
     expect(&events, "slow", "off");
+}
+
+/// How many times the fake QEMU of machine `id` was asked to power down.
+fn presses(support: &Support, id: &str) -> usize {
+    let file = support.run_folder(id).join("fake-qemu.presses");
+    fs::read_to_string(file).map(|text| text.lines().count()).unwrap_or(0)
+}
+
+#[test]
+fn a_guest_that_stops_on_the_first_press_gets_no_second_one() {
+    let support = Support::new();
+    support.machine("prompt", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "prompt").ok);
+    expect(&events, "prompt", "running");
+    assert!(op(&agent, "shutdown", "prompt").ok);
+    expect(&events, "prompt", "stopping");
+    expect(&events, "prompt", "off");
+    assert_eq!(presses(&support, "prompt"), 1);
+}
+
+#[test]
+fn the_installer_disc_reads_and_the_boot_key_go_over_the_machines_control_socket() {
+    // What a Windows install asks of the machine while its disc's prompt stands, on the socket
+    // it asks on, with the agent's own use of that socket going on around it.
+    use guesthouse_core::control;
+    let support = Support::new();
+    support.machine("disc", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "disc").ok);
+    expect(&events, "disc", "running");
+    let socket = support.run_folder("disc").join("qmp.sock");
+    let before = control::disc_bytes_read(&socket).unwrap().unwrap();
+    assert!(before < 64 << 20, "only the boot loader read: {before}");
+    control::send_key(&socket, "spc").unwrap();
+    let after = control::disc_bytes_read(&socket).unwrap().unwrap();
+    assert!(after >= 64 << 20, "Windows PE read once the key answered: {after}");
+    let keys = fs::read_to_string(support.run_folder("disc").join("fake-qemu.keys")).unwrap();
+    assert_eq!(keys.lines().collect::<Vec<_>>(), ["send-key"]);
+    assert!(op(&agent, "force_off", "disc").ok);
+    expect(&events, "disc", "off");
+}
+
+#[test]
+fn a_guest_that_ignores_the_first_press_is_pressed_once_more_and_never_stalls() {
+    let support = Support::new();
+    support.machine("asleep", "wakesfirst");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "asleep").ok);
+    expect(&events, "asleep", "running");
+    assert!(op(&agent, "shutdown", "asleep").ok);
+    expect(&events, "asleep", "stopping");
+    // The next state announced is off: a stalled one would be announced first.
+    expect(&events, "asleep", "off");
+    assert_eq!(presses(&support, "asleep"), 2);
 }
 
 #[test]

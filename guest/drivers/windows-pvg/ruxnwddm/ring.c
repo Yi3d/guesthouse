@@ -21,8 +21,8 @@
 #define RING_COMMANDS_AT	0x1000
 #define RING_SPACE		(RING_BYTES - RING_COMMANDS_AT)
 #define COMMAND_HEADER		12
-// The longest payload the ring takes, in words, as the Linux driver has it.
-#define RING_MAX_WORDS		2048
+// The longest payload the ring takes, in words: 3 header + 2*7168 resources + 4*128 buffers = 14851 < 15000.
+#define RING_MAX_WORDS		15000
 #define PROTOCOL_VERSION	252
 #define CMD_NOP			30
 
@@ -35,6 +35,7 @@ void ruxnwddm_ring_init(RUXNWDDM_ADAPTER *a)
 {
 	ruxnwddm_lock_init(&a->ring.lock);
 	KeInitializeEvent(&a->ring.wake, SynchronizationEvent, FALSE);
+	ruxnwddm_children_init(a);
 }
 
 // Only once the ring is off.
@@ -109,6 +110,7 @@ void ruxnwddm_ring_stop(RUXNWDDM_ADAPTER *a)
 {
 	RUXNWDDM_RING *ring = &a->ring;
 
+	ruxnwddm_children_stop(a);
 	ruxnwddm_lock(&ring->lock);
 	if (ring->on && a->regs) {
 		ruxnwddm_write(a, REG_RING_ON, 0);
@@ -170,7 +172,7 @@ static NTSTATUS ring_queue(RUXNWDDM_ADAPTER *a, ULONG number, const ULONG *paylo
 	for (i = 0; i < words; i++)
 		commands[(at + 3 + i) % ring_words] = payload[i];
 	ring->written += length;
-	ring->sent++;
+	InterlockedIncrement64(&ring->sent);
 	return STATUS_SUCCESS;
 }
 
@@ -219,7 +221,7 @@ static NTSTATUS ring_wait_for(RUXNWDDM_ADAPTER *a, ULONG stamp, ULONG timeout_ms
 			InterlockedExchange(&ring->faulted, 0);
 			if (at != RING_NOT_REFUSED) {
 				ruxnwddm_write(a, REG_RING_RESUME, 0);
-				ring->refused++;
+				InterlockedIncrement64(&ring->refused);
 				refused = TRUE;
 				continue;
 			}

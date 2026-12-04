@@ -10,12 +10,15 @@ use super::guest_upload::{put_big_file, quoted};
 use crate::agent::guest_script;
 use crate::failure::Result;
 use crate::gpu_identity::{INTEL_RENDER, Shown, read_state};
+use crate::guest_driver_store::offered_version_in;
 use crate::log::write_log;
+use crate::settings::driver_folder;
 use crate::setup::amd_system_files::runtime_file_list;
 use crate::setup::cards::nvidia_card_at;
 use crate::setup::guest_driver::guest_driver;
 use crate::setup::guest_driver::{INTEL_STORE_FOLDER, NVIDIA_STORE_FOLDER};
 use crate::setup::guest_files::{guest_file_list, setup_card_device};
+use crate::setup::inf::retail_version;
 use crate::setup::intel::intel_driver_folder;
 use crate::setup::intel_system_list::read_system_list;
 use crate::text::base64_encode;
@@ -48,6 +51,8 @@ const CHECK_SECONDS: u64 = 20;
 const PLACE_SECONDS: u64 = 110;
 /// How the placing script's check, and the count without it, answer: the files a run would copy.
 const TO_PLACE_MARK: &str = "to place ";
+/// How the placing script's comparison answers: the files that are missing or aren't the driver's.
+const DIFFER_MARK: &str = "differ ";
 const FAILED_MARK: &str = "FAILED";
 const KEY_SECONDS: u64 = 20;
 const KEY_MARK: &str = "device key set";
@@ -259,15 +264,65 @@ pub(super) fn place_driver_files(task: &mut Task) -> Result<()> {
             return Ok(());
         }
     };
-    // With the wrapper to put there, NVIDIA's copy would only replace it. Without it, or with it
-    // turned off, NVIDIA's goes in as before, so the guest has NVAPI either way.
-    let list =
-        if task.machine.nvapi_wrapper() && task.context.paths.guest_files().join(NVAPI_WRAPPER).is_file() {
-            without_nvapi(&list)
-        } else {
-            list
-        };
-    place_listed_files(task, &list, None)
+    place_listed_files(task, &list_for_nvapi(task, list), None)
+}
+
+/// With the wrapper to put there, NVIDIA's copy would only replace it. Without it, or with it turned
+/// off, NVIDIA's goes in as before, so the guest has NVAPI either way.
+fn list_for_nvapi(task: &Task, list: String) -> String {
+    let wrapped =
+        task.machine.nvapi_wrapper() && task.context.paths.guest_files().join(NVAPI_WRAPPER).is_file();
+    if wrapped { without_nvapi(&list) } else { list }
+}
+
+/// A Windows on a drive of this PC has NVIDIA's own driver installed, whose files in System32 and
+/// SysWOW64 the PC starts it with, so they stay as they are. A program in the VM loads them by name
+/// with the VM's driver, so the start says when they aren't that driver's.
+pub(super) fn compare_driver_files(task: &mut Task) -> Result<()> {
+    let list = match guest_file_list(task.context) {
+        Ok(list) => list_for_nvapi(task, list),
+        Err(failure) => {
+            write_log(task.context, &format!("driver files: {}", failure.0))?;
+            return Ok(());
+        }
+    };
+    let Ok(script) = guest_script(task.context, SCRIPT_NAME) else {
+        write_log(task.context, "driver files: this program folder has no script to compare them")?;
+        return Ok(());
+    };
+    task.step("Checking the driver's files");
+    send_list(task, &list);
+    let request = format!("& {{\n{script}\n}} {} -Compare", script_arguments(None));
+    let said = task.ask_guest(&request, PLACE_SECONDS);
+    let last = said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("");
+    let Some(count) = last.strip_prefix(DIFFER_MARK).and_then(|count| count.parse::<u32>().ok()) else {
+        write_log(
+            task.context,
+            &format!("driver files: the guest didn't say how they compare: {}", said.trim()),
+        )?;
+        return Ok(());
+    };
+    if count == 0 {
+        return Ok(());
+    }
+    write_log(task.context, &format!("driver files: {}", said.trim()))?;
+    let version = offered_version_in(&driver_folder(task.context)).map(|found| retail_version(&found));
+    let note = driver_files_note(count, version.as_deref());
+    task.error = [task.error.as_str(), &note].join(" ").trim().to_owned();
+    Ok(())
+}
+
+/// What a start says when `count` of NVIDIA's files in the Windows on a drive aren't those of the
+/// VM's driver, which is `version` when it's known.
+fn driver_files_note(count: u32, version: Option<&str>) -> String {
+    let are = if count == 1 { "isn't" } else { "aren't" };
+    let driver =
+        version.map_or_else(|| "the VM's driver".to_owned(), |version| format!("NVIDIA's driver {version}"));
+    format!(
+        "{count} of NVIDIA's files in the Windows on the drive {are} as in {driver}, which the VM has, so \
+         a program in the VM may not find the card. They're left as they are, as the PC starts that \
+         Windows too: start it on the PC itself and install {driver} there. The log says which."
+    )
 }
 
 /// The list without NVIDIA's System32 nvapi64.dll. The 32-bit one in SysWOW64 stays NVIDIA's, as DLSS
@@ -439,13 +494,20 @@ fn device_key_script() -> String {
 /// Windows is up by now, so a key that doesn't take is said and doesn't stop the machine.
 pub(super) fn write_device_key(task: &mut Task) -> Result<()> {
     let said = task.ask_guest(&device_key_script(), KEY_SECONDS);
-    if !said.contains(KEY_MARK) {
-        write_log(task.context, &format!("device key: {}", said.trim()))?;
-        task.error =
-            "Intel's compute drivers will find no GPU, as their registry key did not reach Windows. \
-                      The log says why."
-                .to_owned();
+    if said.contains(KEY_MARK) {
+        return Ok(());
     }
+    if said.trim().is_empty() && task.pid().is_none() {
+        let slot = task.context.slot.number();
+        task.error =
+            crate::stopped::said_for_a_stop(task.context, &task.machine, slot).unwrap_or_default().to_owned();
+        return Ok(());
+    }
+    let why = if said.trim().is_empty() { "the guest's agent did not answer" } else { said.trim() };
+    write_log(task.context, &format!("device key: {why}"))?;
+    task.error = "Intel's compute drivers will find no GPU, as their registry key did not reach Windows. \
+                  The log says why."
+        .to_owned();
     Ok(())
 }
 
@@ -525,5 +587,70 @@ mod tests {
         assert!(script.contains(
             r"-Name 'LevelZeroDriverPath' -PropertyType String -Value 'C:\Windows\System32\HostDriverStore\FileRepository\iigd_dch.inf_amd64_gpupv\ze_intel_gpu64.dll'"
         ));
+    }
+}
+
+#[cfg(test)]
+mod device_key_tests {
+    use super::super::tests::{machine, plain_task_context, with_vm_running};
+    use super::*;
+    use crate::agent::stand_in::ScriptedAgent;
+    use crate::ending::GUEST_SHUTDOWN;
+    use crate::gpu_maker::GpuMaker;
+    use crate::log::read_log;
+    use crate::testing::Scratch;
+    use crate::vm_host::stand_in::RecordingHost;
+    use std::sync::Arc;
+
+    fn intel_task<'a>(context: &'a crate::context::Context, host: &'a RecordingHost) -> Task<'a> {
+        let mut intel = machine(context);
+        intel.use_windows_card(GpuMaker::Intel, "0000:00:02.0");
+        crate::agent::make_token(context, &intel).unwrap();
+        Task::new(context, host, "start", intel)
+    }
+
+    #[test]
+    fn a_vm_that_shut_down_while_writing_the_device_key_does_not_blame_the_key() {
+        let scratch = Scratch::new();
+        let mut context = plain_task_context(&scratch);
+        context.agent = Arc::new(ScriptedAgent::answering(&[""]));
+        let run = context.run_folder(None);
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("ended-as"), GUEST_SHUTDOWN).unwrap();
+        let host = RecordingHost::default();
+        let mut task = intel_task(&context, &host);
+        write_device_key(&mut task).unwrap();
+        assert_eq!(task.error, "");
+        let log = read_log(&context);
+        assert!(!log.contains("device key:"), "{log}");
+        assert!(log.contains("was shut down from inside the guest."), "{log}");
+    }
+
+    #[test]
+    fn an_unresponsive_agent_while_the_vm_runs_still_notes_the_missed_device_key() {
+        let scratch = Scratch::new();
+        let mut context = plain_task_context(&scratch);
+        context.agent = Arc::new(ScriptedAgent::answering(&[""]));
+        with_vm_running(&context);
+        let host = RecordingHost::default();
+        let mut task = intel_task(&context, &host);
+        write_device_key(&mut task).unwrap();
+        assert!(task.error.contains("registry key"), "{}", task.error);
+        let log = read_log(&context);
+        assert!(log.contains("device key: the guest's agent did not answer"), "{log}");
+    }
+
+    #[test]
+    fn a_device_key_error_from_windows_is_logged_as_returned() {
+        let scratch = Scratch::new();
+        let mut context = plain_task_context(&scratch);
+        context.agent = Arc::new(ScriptedAgent::answering(&["Access is denied\r\n"]));
+        with_vm_running(&context);
+        let host = RecordingHost::default();
+        let mut task = intel_task(&context, &host);
+        write_device_key(&mut task).unwrap();
+        assert!(task.error.contains("registry key"), "{}", task.error);
+        let log = read_log(&context);
+        assert!(log.contains("device key: Access is denied"), "{log}");
     }
 }

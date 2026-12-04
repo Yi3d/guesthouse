@@ -24,7 +24,10 @@ struct GuesthouseApp: App {
                 .environment(library)
                 .guesthouseLook()
         }
-        .defaultSize(width: 1100, height: 720)
+        // Wide enough for the machine toolbar: five tabs (about 440 points), Shut Down, More and
+        // Open Screen (about 290 more) and the machine's name must fit beside a 248-point sidebar
+        // without Open Screen falling into the » overflow menu.
+        .defaultSize(width: 1280, height: 720)
         // Always there at launch, even when the last run ended with it closed: the library is
         // the app, and `--screen` opens its window from it.
         .defaultLaunchBehavior(.presented)
@@ -66,6 +69,8 @@ struct AppCommands: Commands {
     let library: Library
     @Environment(\.openWindow) private var openWindow
     @AppStorage(SettingsKey.showScreenStatistics) private var showStatistics = false
+    /// The screen window in front, if one is.
+    @FocusedValue(\.screenSession) private var screen
 
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
@@ -101,6 +106,13 @@ struct AppCommands: Commands {
             Button("Open Screen") { act { openWindow(id: ScreenWindow.windowID, value: $0.id) } }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(!canOpenScreen)
+            Divider()
+            // For the screen window in front: a game needs the pointer held and its motion.
+            Button(screen?.pointerTaken == true ? "Give the Pointer Back" : "Take the Pointer for Games") {
+                screen?.togglePointer?()
+            }
+            .keyboardShortcut(KeyEquivalent(Character(ScreenView.pointerKey)), modifiers: [.control, .command])
+            .disabled(screen?.input == nil)
         }
         // There is no help book yet, so no Help item that would only say so.
         CommandGroup(replacing: .help) {}

@@ -6,6 +6,7 @@ mod apps_page;
 mod args;
 mod change;
 mod copies;
+mod disks;
 mod idle;
 mod make;
 mod open;
@@ -113,14 +114,18 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   show MACHINE               its settings
   set MACHINE SETTING VALUE  cores, ram, vram, screen, refresh, network, passt, bridge, only-through,
                              dns, sound, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
-                             app-windows, remote-view, auto-snapshot, share-read-only
-                             throwaway, vendor-id
+                             app-windows, remote-view, auto-snapshot, share-read-only, iso,
+                             throwaway, vendor-id, system-drive
                              only-through is an interface's name, such as wg0, or off. dns is an
-                             IPv4 address, or auto. vendor-id takes retry: a Windows machine kept
-                             on Microsoft's vendor ID has its card maker's tried again at the next
-                             start
+                             IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
+                             retry: a Windows machine kept on Microsoft's vendor ID has its card
+                             maker's tried again at the next start. system-drive is a whole
+                             drive of this PC, by its name under /dev/disk/by-id, that a Windows
+                             machine starts from in place of its disk image, or none
   forward MACHINE add|remove tcp|udp HOST GUEST
                              a port on this PC that reaches a port in the guest
+  disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete]
+                             extra virtual disks (qcow2) of a machine that is off
 
   setup [--driver PATH] [--card PCI]
                              the first-run setup for GPU machines
@@ -188,6 +193,7 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
         Command::New { name, options } => make::new_machine(context, name, &options, out)?,
         Command::Set { name, key, value } => change::set(context, find(context, name)?, key, value, out)?,
         Command::Forward { name, change } => change::forward(context, find(context, name)?, &change, out)?,
+        Command::Disk { name, change } => disks::run(context, find(context, name)?, &change, out)?,
         Command::Setup { driver, card } => setup::setup(context, driver, card, out)?,
         Command::Remove { name, yes } => make::remove(context, &find(context, name)?, yes, out)?,
         Command::Snapshots(name) => snapshots::list(context, &find(context, name)?, out)?,

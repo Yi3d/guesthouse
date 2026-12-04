@@ -19,6 +19,7 @@ use guesthouse_hcs::network::{self, Endpoint, GUID};
 use guesthouse_hcs::schema::network::{Network, bridged_network_id, bridged_network_name};
 use guesthouse_hcs::schema::{Gpu, ModifySettingRequest, NetworkAdapter};
 use guesthouse_hcs::serial::{self, OpenError, SerialPort, Server};
+use guesthouse_hcs::services;
 use guesthouse_hcs::system::{self, ComputeSystem};
 use guesthouse_hcs::worker;
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
@@ -72,8 +73,16 @@ pub fn boot_with(
     stop: Arc<AtomicBool>,
     ctl: GuestCtl,
 ) -> Result<(), String> {
-    sink.state(State::Starting);
-    let ran = run(settings, &sink, stop, &ctl);
+    // A Windows guest's first boot ends once it's set up and the machine boots again, as only a
+    // boot that starts with the guest set up has the card, and so a screen in the viewer.
+    let ran = loop {
+        sink.state(State::Starting);
+        match run(settings, &sink, Arc::clone(&stop), &ctl) {
+            Ok(true) => continue,
+            Ok(false) => break Ok(()),
+            Err(error) => break Err(error),
+        }
+    };
     ctl.end();
     sink.state(State::Off);
     ran
@@ -85,7 +94,7 @@ fn run(
     sink: &Arc<dyn Sink>,
     stop: Arc<AtomicBool>,
     ctl: &GuestCtl,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     need_elevation()?;
     let disk = absolute(&settings.disk)?;
     // A snapshot cut short by a crash is finished or undone first, so the disk is there to boot.
@@ -162,7 +171,7 @@ fn run(
                 sink.as_ref(),
             )?;
             if !record.installed {
-                sink.note("This boot installs Ubuntu. The machine turns itself off when it's done.");
+                sink.note("This boot installs Linux from its installer. The machine turns itself off when it's done.");
             }
         }
     }
@@ -211,7 +220,13 @@ fn run(
     // GPU-PV was in setup or shutting down, and setup doesn't need it. The guest's first boot
     // finishes setup, and every boot after has the card.
     if card.is_some() && !record.installed {
-        sink.note("This boot sets the guest up, with no card. The boots after it have the card.");
+        sink.note(match record.guest {
+            Guest::Windows => {
+                "This boot sets the guest up, with no card. It restarts once it's set up, and has the card \
+                 from then on."
+            }
+            Guest::Linux => "This boot sets the guest up, with no card. The boots after it have the card.",
+        });
     }
     if let Some(card) = card.as_ref().filter(|_| record.installed) {
         let change = ModifySettingRequest::gpu(&Gpu::list([card.interface_path.as_str()]));
@@ -222,7 +237,8 @@ fn run(
     }
 
     let pipe = machine.serial_pipe();
-    // The serial port is taken only from the machine's own worker, which runs as the machine's account.
+    // The serial port is taken only from the Host Compute Service or the machine's own worker, which
+    // runs as the machine's account.
     let serial_pipe = running
         .properties()
         .map_err(|error| error.to_string())
@@ -230,7 +246,7 @@ fn run(
             parse_guid(&properties.runtime_id)
                 .ok_or_else(|| format!("HCS gave the machine the runtime ID {:?}", properties.runtime_id))
         })
-        .map(|id| SerialPipe { name: pipe, worker: Server::Account(worker::account(id)) });
+        .map(|id| SerialPipe { name: pipe, worker: worker::account(id) });
     let unjailed = !settings.jail;
     let disk = machine.disk.clone();
     let heard = Arc::new(AtomicBool::new(false));
@@ -243,6 +259,11 @@ fn run(
     let line_stop = Arc::clone(&stop);
     let mut marked = false;
     let mut screen_kept = false;
+    // Set when a Windows guest with a card has just been set up: it's asked to shut down, and the
+    // machine boots again with the card.
+    let for_card = Arc::new(AtomicBool::new(false));
+    let line_for_card = Arc::clone(&for_card);
+    let restarts = record.guest == Guest::Windows && card.is_some() && !until_report;
     let on_line = move |line: &str| {
         heard_here.store(true, Ordering::SeqCst);
         // The same as Ctrl+C: the guest is asked to shut down, and stopped if it won't.
@@ -267,6 +288,10 @@ fn run(
             marked = true;
             let kept = Record::load(&disk).and_then(|kept| Record { installed: true, ..kept }.save(&disk));
             match kept {
+                Ok(()) if restarts => {
+                    line_sink.note("The guest is set up. It restarts now, and has its card from then on.");
+                    line_for_card.store(true, Ordering::SeqCst);
+                }
                 Ok(()) => line_sink.note("The guest is set up. The next boot gives it its card."),
                 Err(error) => line_sink.problem(error),
             }
@@ -292,9 +317,13 @@ fn run(
     sink.note("Waiting for the guest.");
     let limit = settings.for_minutes.map(|minutes| Duration::from_secs(minutes * 60));
     let silence = installing.then_some((INSTALL_SILENCE, heard));
-    let waited = wait(&running, &stop, limit, silence, ctl, sink);
+    let waited = wait(&running, &stop, &for_card, limit, silence, ctl, sink);
     ended.store(true, Ordering::SeqCst);
-    ctl.end();
+    // A machine that boots again keeps its handle for the next boot's port.
+    match waited {
+        Ok(true) => ctl.detach(),
+        _ => ctl.end(),
+    }
     // The report a Windows guest writes on its own disk can be read once the machine has let go.
     drop(running);
     if guest == Guest::Windows {
@@ -381,13 +410,16 @@ impl Read for Reading {
 fn wait(
     running: &ComputeSystem,
     stop: &AtomicBool,
+    for_card: &AtomicBool,
     limit: Option<Duration>,
     silence: Option<(Duration, Arc<AtomicBool>)>,
     ctl: &GuestCtl,
     sink: &Arc<dyn Sink>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let started = Instant::now();
     let mut asked = false;
+    // The shutdown was asked for the card, and nobody has asked for a stop since.
+    let mut again = false;
     let mut first_answer = true;
     let mut unreadable = 0u32;
     loop {
@@ -412,17 +444,20 @@ fn wait(
             if let Err(error) = running.terminate() {
                 sink.problem(format!("{error}"));
             }
-            return Ok(());
+            return Ok(false);
         }
-        if stop.swap(false, Ordering::SeqCst) {
+        // A guest already asked to stop isn't asked again for its card.
+        let ours = !asked && for_card.swap(false, Ordering::SeqCst);
+        if ours || stop.swap(false, Ordering::SeqCst) {
             if asked {
                 sink.note("Stopping it now.");
                 if let Err(error) = running.terminate() {
                     sink.problem(format!("{error}"));
                 }
-                return Ok(());
+                return Ok(false);
             } else {
                 asked = true;
+                again = ours;
                 sink.state(State::Stopping);
                 if ask_on_port(ctl) {
                     sink.note(
@@ -452,7 +487,7 @@ fn wait(
                 unreadable = 0;
                 if properties.stopped() {
                     sink.note(format!("The machine stopped: {} {}", properties.state, properties.exit_type));
-                    return Ok(());
+                    return Ok(again);
                 }
             }
             Err(error) => {
@@ -514,37 +549,55 @@ fn print_serial(
     }
 }
 
-/// A machine's serial port's pipe, and who must be serving it: the machine's worker.
+/// A machine's serial port's pipe, and the account its worker runs as.
 struct SerialPipe {
     name: String,
-    worker: Server,
+    worker: String,
 }
 
-/// The serial port, once the machine's worker serves it. The first time it has a while to appear
-/// before that's told as a problem; after a restart it's waited for for as long as the machine runs.
-/// A pipe of its name served by any other process is let go, told once, and the port looked for
-/// again.
+impl SerialPipe {
+    /// Who may be serving the pipe: the Host Compute Service, in the process Windows' service
+    /// manager says it runs in now, or the machine's worker.
+    fn servers(&self) -> Vec<Server> {
+        let service = services::process(services::HOST_COMPUTE)
+            .map(|process| Server::Service { name: services::HOST_COMPUTE.to_owned(), process });
+        service.into_iter().chain([Server::Account(self.worker.clone())]).collect()
+    }
+}
+
+/// The serial port, once the Host Compute Service or the machine's worker serves it. The first time
+/// it has a while to appear before that's told as a problem; after a restart it's waited for for as
+/// long as the machine runs. A pipe of its name served by any other process is let go, told once,
+/// and the port looked for again.
 fn open_port(
-    SerialPipe { name: pipe, worker }: &SerialPipe,
+    serial: &SerialPipe,
     opened_before: bool,
     ended: &AtomicBool,
     sink: &dyn Sink,
 ) -> Option<Arc<SerialPort>> {
+    let pipe = &serial.name;
     let started = Instant::now();
-    let mut told = false;
+    let mut let_go = false;
     loop {
         if ended.load(Ordering::SeqCst) {
             return None;
         }
-        match SerialPort::open(pipe, worker) {
+        match SerialPort::open(pipe, &serial.servers()) {
             Ok(port) => return Some(Arc::new(port)),
             Err(error) if !opened_before && started.elapsed() >= Duration::from_secs(SERIAL_SECONDS) => {
-                sink.problem(format!("The guest's serial port at {pipe} could not be opened: {error}"));
+                sink.problem(if let_go {
+                    format!(
+                        "The guest's serial port at {pipe} stays unread: its pipe was let go, and has \
+                         taken no connection since ({error})."
+                    )
+                } else {
+                    format!("The guest's serial port at {pipe} could not be opened: {error}")
+                });
                 return None;
             }
             Err(error @ OpenError::OtherServer { .. }) => {
-                if !told {
-                    told = true;
+                if !let_go {
+                    let_go = true;
                     sink.problem(format!("The pipe {pipe} isn't taken as the guest's serial port: {error}."));
                 }
                 thread::sleep(POLL);

@@ -10,12 +10,17 @@ struct DetailsTab: View {
     @Environment(Library.self) private var library
     @State private var showingTechnical = false
     @State private var usage: DiskUsage?
+    @State private var driver = DriverStatus.none
+    @State private var reinstalling = false
+    @State private var driverFailure: String?
+    @State private var startingOver = false
     private var graphics: GraphicsCounts? { library.graphics[machine.agentID] }
 
     var body: some View {
         VStack(spacing: 16) {
             Form {
                 about
+                if machine.startable { startingSection }
                 trouble
                 Section {
                     LabeledContent {
@@ -38,6 +43,8 @@ struct DetailsTab: View {
         .frame(maxWidth: 760)
         .frame(maxWidth: .infinity)
         .task(id: machine.disk) { usage = DiskUsage.read(path: machine.disk) }
+        .task(id: library.status(of: machine).isAlive) { driver = library.driverStatus(machine) }
+        .sheet(isPresented: $startingOver) { StartOverSheet(machine: machine) }
     }
 
     private var about: some View {
@@ -66,6 +73,23 @@ struct DetailsTab: View {
         }
     }
 
+    private var startingSection: some View {
+        Section("Starting") {
+            Toggle(isOn: Binding(
+                get: { machine.startWithPC },
+                set: { library.setStartWithPC(machine, on: $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Start when Guesthouse opens at login")
+                    if !LoginItem.isOn {
+                        Text("Turn on \"Open Guesthouse when you log in\" in Settings for this to run at sign-in.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
     private var trouble: some View {
         Section("If something is wrong") {
             LabeledContent {
@@ -78,18 +102,29 @@ struct DetailsTab: View {
                 }
             }
             LabeledContent {
-                Button("Reinstall Driver") {}
-                    .disabled(true)
-                    .help("Needs the guest's help, which is not built yet")
+                Button(driverOffer?.title ?? String(localized: "Reinstall Driver")) { reinstallDriver() }
+                    .disabled(driverOffer?.enabled != true || reinstalling)
+                    .help(driverOffer?.reason ?? "")
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Install the graphics driver again")
-                    Text("Puts the current driver back. Nothing else in the machine is touched.")
-                        .font(.callout).foregroundStyle(.secondary)
+                    Text(driverHint).font(.callout).foregroundStyle(.secondary)
                 }
             }
             LabeledContent("Show the log") {
                 Button("Show Log") { showLog() }
+            }
+            if machine.startable {
+                LabeledContent {
+                    Button("Start Over…", role: .destructive) { startingOver = true }
+                        .disabled(library.status(of: machine).isAlive || library.install(of: machine)?.state == "running")
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Start over")
+                        Text("Erases this machine's disk and snapshots and installs a fresh system.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
             }
         }
     }
@@ -109,7 +144,29 @@ struct DetailsTab: View {
         }
     }
 
+    /// Reinstall, or Install when the install left the driver out: the core's offer.
+    private var driverOffer: DriverStatus.Offer? { driver.offer("reinstall") ?? driver.offer("install") }
+
+    private var driverHint: String {
+        if reinstalling { return String(localized: "Downloading and checking the driver…") }
+        if let driverFailure { return driverFailure }
+        if let message = driver.message, driver.pending != nil { return message }
+        return driverOffer?.reason
+            ?? String(localized: "Puts the newest driver in at the machine's next start. Nothing else in the machine is touched.")
+    }
+
     // MARK: Actions
+
+    private func reinstallDriver() {
+        guard let action = driverOffer?.action else { return }
+        reinstalling = true
+        driverFailure = nil
+        Task {
+            driverFailure = await library.askForDriver(machine, action: action)
+            reinstalling = false
+            driver = library.driverStatus(machine)
+        }
+    }
 
     private func showLog() {
         let folder = URL(filePath: machine.folder)

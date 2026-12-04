@@ -52,12 +52,13 @@ impl RealSteps<'_> {
         let files = [
             (
                 "user-data",
-                ubuntu::user_data(
+                ubuntu::user_data_with_ssh(
                     account,
                     &self.setup.id,
                     &ubuntu::mac_time_zone(),
                     self.setup.desktop,
                     crate::keyboard_layout::mac_layout(),
+                    self.setup.remote_access.ssh,
                 ),
             ),
             (ubuntu::ACCOUNT_FILE, ubuntu::account_file(account, secret)),
@@ -81,9 +82,9 @@ impl RealSteps<'_> {
         secret: &str,
     ) -> Result<(), StepError> {
         let attempt = self.control.now_ms();
-        let (user_data, setup): (fn(_, _, _, _, _) -> String, String) = match self.setup.guest {
-            Guest::Fedora => (fedora::user_data, fedora::setup_script()),
-            _ => (debian::user_data, debian::setup_script()),
+        let (user_data, setup): (fn(_, _, _, _, _, _) -> String, String) = match self.setup.guest {
+            Guest::Fedora => (fedora::user_data_with_ssh, fedora::setup_script()),
+            _ => (debian::user_data_with_ssh, debian::setup_script()),
         };
         let files = [
             (
@@ -94,6 +95,7 @@ impl RealSteps<'_> {
                     &ubuntu::mac_time_zone(),
                     self.setup.desktop,
                     crate::keyboard_layout::mac_layout(),
+                    self.setup.remote_access.ssh,
                 ),
             ),
             ("meta-data", debian::meta_data(&self.setup.id, attempt)),
@@ -250,8 +252,12 @@ impl RealSteps<'_> {
                 self.control.start(&self.setup.id).map_err(StepError::new)?;
             }
             let heard = self.wait_for(FIRST_START_MAX_MS, FIRST_START_MAX_MS, 0, progress, |text| {
-                text.contains(marker::FIRST_START).then_some(Ok(()))
+                text.contains(marker::FIRST_START).then(|| Ok(text.to_owned()))
             })?;
+            // Its driver's version and its start-time service, as it reported them.
+            if let Some(said) = &heard {
+                crate::driver_update::note_install(&self.folder(), said);
+            }
             return Ok(if heard.is_some() { Ended::Done } else { Ended::Stopped });
         }
         self.control.start(&self.setup.id).map_err(StepError::new)?;

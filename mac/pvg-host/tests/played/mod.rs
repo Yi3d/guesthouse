@@ -19,7 +19,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static INSTANCE: AtomicU64 = AtomicU64::new(0);
 pub use wire::{Access, Answer, BAR_DEVICE, BAR_MAPPER, MESSAGE_BYTES, PROTOCOL, Request};
 
 const MEMORY_AT: u64 = 0x4000_0000;
@@ -34,6 +37,19 @@ const DESCRIPTORS: u64 = 0x1A_0000;
 const PAGE_LIST: u64 = 0x1A_4000;
 const RING: u64 = 0x20_0000;
 const SURFACE: u64 = 0x30_0000;
+/// A child ring's page list and its four pages, for the tests that use one.
+const CHILD_LIST: u64 = 0x1B_0000;
+const CHILD_RING: u64 = 0x1C_0000;
+const CHILD_BYTES: u32 = 0x1_0000;
+/// A user task's root page, its table's top page, and one page of the table's lowest level that
+/// every entry of the top names.
+const USER_ROOT: u64 = 0x1D_0000;
+const USER_TOP: u64 = 0x1D_4000;
+const USER_LEAF: u64 = 0x1D_8000;
+const TASK_TABLE: u64 = 0x1E_0000;
+const GLYPH: u64 = 0x1E_4000;
+/// What one page of a table's lowest level names: 4096 pages of 16 KiB.
+const LEAF_BYTES: u64 = 64 << 20;
 
 const RING_BYTES: u32 = 0x1_0000;
 const COMMANDS_AT: u32 = 0x1000;
@@ -57,8 +73,9 @@ pub struct Memory {
 }
 
 impl Memory {
-    pub fn new() -> Self {
-        let name = std::ffi::CString::new(format!("/pvg-host-test-{}", std::process::id())).expect("a name");
+    pub fn new(instance: u64) -> Self {
+        let name = std::ffi::CString::new(format!("/pvg-host-test-{}-{instance}", std::process::id()))
+            .expect("a name");
         // SAFETY: the name ends in a zero; the object is new, and unlinked at once.
         let descriptor =
             unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600) };
@@ -249,8 +266,9 @@ pub fn runnable() -> bool {
 /// Starts the program with these arguments besides its sockets and modes, and plays QEMU and a
 /// guest's driver up to a surface of [`COLOUR`] the display can swap to. Nothing is shown yet.
 pub fn start(arguments: &[&str]) -> Guest {
+    let instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
     // A socket's path may be 103 bytes, and the system's own temporary folder is long already.
-    let folder = PathBuf::from(format!("/tmp/pvg-host-{}", std::process::id()));
+    let folder = PathBuf::from(format!("/tmp/pvg-host-{}-{instance}", std::process::id()));
     fs::create_dir_all(&folder).expect("a folder for the sockets");
     let (socket, control) = (folder.join("qemu.sock"), folder.join("control.sock"));
     let child = Command::new(env!("CARGO_BIN_EXE_guesthouse-pvg-host"))
@@ -263,7 +281,7 @@ pub fn start(arguments: &[&str]) -> Guest {
     wait_for(&socket);
 
     // QEMU's greeting: one range of guest memory, with its file.
-    let memory = Memory::new();
+    let memory = Memory::new(instance);
     let mut qemu =
         Qemu { stream: UnixStream::connect(&socket).expect("the program listens"), interrupts: Vec::new() };
     qemu.stream.set_read_timeout(Some(PATIENCE)).expect("a timeout");
@@ -318,7 +336,8 @@ pub fn start(arguments: &[&str]) -> Guest {
     qemu.write(0x1004, RING_BYTES);
     qemu.write(0x1010, COMMANDS_AT);
     qemu.write(0x1000, 1);
-    memory.put(TASK_ROOT, &[0, 1]);
+    memory.put(TASK_TABLE, &[page(GLYPH)]);
+    memory.put(TASK_ROOT, &[page(TASK_TABLE), 1]);
     guest.ring.command(&guest.memory, &mut guest.qemu, 56, &[0, 0x10_0000, 0, page(TASK_ROOT)]);
     guest.ring.command(&guest.memory, &mut guest.qemu, 1, &[0, page(STATE_PAGE)]);
     assert_eq!(
@@ -341,8 +360,141 @@ impl Guest {
         self.memory.put(SURFACE, &words);
     }
 
-    /// Has the display show the surface, as the guest's driver swaps to a new picture.
+    /// Asks the guest to show the surface, as the guest's driver swaps to a new picture.
     pub fn swap(&mut self) {
         self.ring.command(&self.memory, &mut self.qemu, SWAP, &[0, 0, SURFACE_ID, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// Sends a solid-colour hardware cursor glyph.
+    pub fn send_cursor_glyph(&mut self, width: u32, height: u32, hot_x: u32, hot_y: u32, pixel: u32) {
+        let count = (width * height) as usize;
+        let words = vec![pixel; count];
+        self.memory.put(GLYPH, &words);
+        let row_bytes = width * 4;
+        let checksum = pixel.wrapping_mul(count as u32);
+        self.ring.command(
+            &self.memory,
+            &mut self.qemu,
+            4,
+            &[
+                0,
+                0,
+                0,
+                0,
+                row_bytes * height,
+                0,
+                row_bytes,
+                0,
+                width | (height << 16),
+                hot_x | (hot_y << 16),
+                checksum,
+            ],
+        );
+    }
+
+    /// Updates cursor position and visibility on the PVG display state page.
+    pub fn send_cursor_state(&mut self, x: i32, y: i32, shown: bool) {
+        self.memory.put(STATE_PAGE + 0xE00, &[((y as u32) << 16) | (x as u32 & 0xFFFF)]);
+        self.memory.put(STATE_PAGE + 0xE04, &[u32::from(shown)]);
+        self.ring.command(&self.memory, &mut self.qemu, 5, &[0, u32::from(shown)]);
+        self.qemu.write(0x1220, 0);
+    }
+
+    /// Maps a 64-bit half-float (`RGhA`) surface filled with `(lo, hi)` 64-bit pixels and swaps to it.
+    pub fn swap_hdr_rgba16f(&mut self, id: u32, lo: u32, hi: u32) {
+        let bytes = u64::from(WIDTH * HEIGHT * 8).next_multiple_of(PAGE_BYTES);
+        let words = [lo, hi].repeat((bytes / 8) as usize);
+        let hdr_surface = SURFACE + 0x10_0000;
+        let hdr_page_list = PAGE_LIST + 0x4000;
+        self.memory.put(hdr_surface, &words);
+        let descriptor = DESCRIPTORS + u64::from(id) * 0x200;
+        self.memory.put(descriptor, &[mapper_page(hdr_page_list), u32::from_be_bytes(*b"RGhA")]);
+        self.memory.put(descriptor + 0x10, &[bytes as u32, WIDTH << 8 | 1, HEIGHT << 8 | 1, WIDTH * 8, 8]);
+        let pages: Vec<u32> =
+            (0..bytes / PAGE_BYTES).map(|index| mapper_page(hdr_surface + index * PAGE_BYTES)).collect();
+        self.memory.put(hdr_page_list, &pages);
+        let slot = MAPPER_RING + 16;
+        self.memory.put(slot, &[1, id, u32::MAX, 0]);
+        self.qemu.mapper_write(0x1018, 2);
+        let since = Instant::now();
+        while self.qemu.mapper_read(0x1020) < 2 {
+            assert!(since.elapsed() < PATIENCE, "the mapper never took HDR command");
+        }
+        assert_eq!(self.memory.word(slot + 8), 0, "the mapper took the RGhA surface");
+        self.ring.command(&self.memory, &mut self.qemu, SWAP, &[0, 0, id, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// Sends a command in the first ring and waits until the device has stamped it.
+    pub fn first_ring_command(&mut self, number: u32, payload: &[u32]) {
+        self.ring.command(&self.memory, &mut self.qemu, number, payload);
+    }
+
+    /// Writes the first ring's written position as it is, which tells the device nothing new:
+    /// the guard passes nothing and the framework is not called.
+    pub fn write_nothing_new(&mut self) {
+        let written = self.ring.written;
+        self.qemu.write(0x1008, written);
+    }
+
+    /// Defines user task `id` of `bytes` as the Windows driver does, with a table of two levels
+    /// (`pvg_task.c`: 4 GiB). Every entry of the top names the same page of the lowest level,
+    /// which names no page: the guard reads all of it all the same.
+    pub fn define_user_task(&mut self, id: u32, bytes: u64) {
+        let leaves = bytes.div_ceil(LEAF_BYTES) as usize;
+        self.memory.put(USER_TOP, &vec![page(USER_LEAF); leaves]);
+        self.memory.put(USER_ROOT, &[page(USER_TOP), 2, 0, 0, 0x1000]);
+        self.first_ring_command(56, &[id << 1, bytes as u32, (bytes >> 32) as u32, page(USER_ROOT)]);
+    }
+
+    /// Defines child ring `id` as the Windows driver does: its descriptor in the root page, its
+    /// page list, and the first ring's command 48. Its stamp cell is its id.
+    pub fn define_child(&mut self, id: u32) -> ChildRing {
+        let descriptor = ROOT_PAGE + 0x400 + u64::from(id - 1) * 20;
+        let pages: Vec<u32> = (0..4).map(|index| page(CHILD_RING + index * PAGE_BYTES)).collect();
+        self.memory.put(CHILD_LIST, &pages);
+        self.memory.put(descriptor, &[0, 0, u32::MAX, id, page(CHILD_LIST)]);
+        self.first_ring_command(48, &[id]);
+        assert_ne!(self.memory.word(descriptor + 12) & 1 << 16, 0, "the device defined child ring {id}");
+        ChildRing { id, descriptor, written: 0, stamp: 0 }
+    }
+}
+
+/// A child ring of the guest's, written into its memory by hand.
+pub struct ChildRing {
+    pub id: u32,
+    descriptor: u64,
+    written: u32,
+    stamp: u32,
+}
+
+impl ChildRing {
+    /// Writes one command into the ring and its new position into the descriptor, as the Windows
+    /// driver's queue call does, and returns the stamp it carries. The doorbell is the caller's.
+    pub fn put(&mut self, memory: &Memory, number: u32, payload: &[u32]) -> u32 {
+        let length = (3 + payload.len() as u32) * 4;
+        self.stamp = self.stamp.wrapping_add(1).max(1);
+        let words = [number, length, self.stamp].into_iter().chain(payload.iter().copied());
+        for (index, word) in words.enumerate() {
+            let place = self.written.wrapping_add(index as u32 * 4) % CHILD_BYTES;
+            memory.put(CHILD_RING + u64::from(place), &[word]);
+        }
+        self.written = self.written.wrapping_add(length);
+        memory.put(self.descriptor, &[self.written]);
+        self.stamp
+    }
+
+    /// The doorbell: the ring's id written to the wake register.
+    pub fn wake(&self, qemu: &mut Qemu) {
+        qemu.write(0x1020, self.id);
+    }
+
+    /// The last stamp the device wrote into the ring's cell.
+    pub fn stamped(&self, memory: &Memory) -> u32 {
+        memory.word(RING + u64::from(self.id) * 4)
+    }
+
+    /// Where the device has refused a command in the ring, or all ones.
+    pub fn refused_at(&self, memory: &Memory) -> u32 {
+        memory.word(self.descriptor + 8)
     }
 }

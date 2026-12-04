@@ -38,11 +38,15 @@
 #define RUXNPVG_CMD_TASK_UNMAP		34	// a part of a task's memory, as Linux's pvg_placement_put
 #define RUXNPVG_CMD_TASK_DELETE_RESOURCE	37
 #define RUXNPVG_CMD_TASK_DELETE_OBJECT	40
+#define RUXNPVG_CMD_DEFINE_RING		48
+#define RUXNPVG_CMD_DELETE_RING		49
 #define RUXNPVG_CMD_TASK_SYNC		53
 #define RUXNPVG_CMD_TASK_DEFINE		56
 #define RUXNPVG_CMD_TASK_EXEC		67
 #define RUXNPVG_CMD_DISPLAY_STATE_PAGE	1
 #define RUXNPVG_CMD_DISPLAY_ACK		2
+#define RUXNPVG_CMD_CURSOR_GLYPH	4
+#define RUXNPVG_CMD_CURSOR_SHOW		5
 #define RUXNPVG_CMD_DISPLAY_SWAP	8
 
 // The page table has two levels. A page of the table holds 4096 entries, so
@@ -52,33 +56,33 @@
 #define TASK_TABLE_SHIFT	12
 #define TASK_TABLE_ENTRIES	(1U << TASK_TABLE_SHIFT)
 #define TASK_ENTRY_WRITABLE	0x80000000U
-// A task is 1 GiB (16 tables of 64 MiB), the guard's most_user_leaves 16.
-// Parameters\TaskMiB (a multiple of 64 from 1024 to 4096) asks for more,
-// only where the host's guard allows a task more than 16 tables.
-#define TASK_BYTES		(1ULL << 30)
-#define TASK_MOST_BYTES		(4ULL << 30)
+// A task defaults to 4 GiB (64 tables of 64 MiB), matching the baseline
+// guard limit, and scales up to 16 GiB (256 tables of 64 MiB) when
+// Parameters\TaskMiB (a multiple of 64 from 1024 to 16384) asks for more.
+#define TASK_BYTES		(4ULL << 30)
+#define TASK_MOST_BYTES		(16ULL << 30)
 #define TASK_TABLES		((ULONG)(TASK_MOST_BYTES >> RUXNWDDM_PAGE_SHIFT) >> TASK_TABLE_SHIFT)
 ULONG64 pvg_task_bytes(void);
-#define TASK_FREE_PLACES	256	// places given back that a task keeps
+#define TASK_FREE_PLACES	2048	// places given back that a task keeps
 
 // Object numbers run from 1 to this less one. The device took lists of
 // 4,096 and 16,384 entries each over several pages (harness scenes
 // object-3000 and object-16000); a list of one count with the other at one
-// page was refused.
-#define TASK_MAX_OBJECTS	16384
+// page was refused. Lists of 32,768 and 65,536 entries (and placement lists
+// as long) were taken too and drew right (harness tess scenes ol32768 and
+// ol65536, 2026-12-01; only low numbers used in them).
+#define TASK_MAX_OBJECTS	32768
 // The object list has 12 bytes an object number and the placement list 16,
 // each over whole pages of its own, page by page (not one block).
 #define TASK_OBJECT_LIST_PAGES	\
 	((TASK_MAX_OBJECTS * 12 + RUXNWDDM_PAGE_SIZE - 1) / RUXNWDDM_PAGE_SIZE)
 #define TASK_PLACEMENT_LIST_PAGES	\
 	((TASK_MAX_OBJECTS * 16 + RUXNWDDM_PAGE_SIZE - 1) / RUXNWDDM_PAGE_SIZE)
-// The driver's part of a task: the object list, the placement list and 128
+// The driver's part of a task: the object list, the placement list and 256
 // pages of descriptions (entered as they are needed), then the buffer
-// objects from 4 MiB on. 16 pages ran out at 2,064 objects in run rn82
-// (a texture's description takes two 64-byte pieces); 128 give every
-// object number up to 128 bytes.
-#define TASK_DESCRIPTION_PAGES	128
-#define TASK_FIRST_BO_PAGE	256
+// objects from 8 MiB on.
+#define TASK_DESCRIPTION_PAGES	256
+#define TASK_FIRST_BO_PAGE	512
 // Descriptions are given room in pieces of this size.
 #define TASK_DESCRIPTION_SLOT	64
 #define TASK_DESCRIPTION_SLOTS	\
@@ -108,6 +112,7 @@ struct pvg_bo {
 	PVOID user;		// where it is mapped in the maker, or NULL
 	ULONG first_page;	// where it lies in the task, in device pages
 	ULONG objects;		// objects of the task that name it
+	ULONG64 last_used_stamp;
 };
 
 struct pvg_surface;
@@ -125,12 +130,15 @@ struct pvg_object {
 	USHORT format;
 	UCHAR type;		// its MTLTextureType, and its slices (six faces to a cube)
 	ULONG slices;
+	ULONG64 last_used_stamp;
 };
 
 struct pvg_task {
 	ULONG id;
 	BOOLEAN defined;	// the device knows the task
 	BOOLEAN lost;		// the device would not let it go: its pages stay
+	RUXNWDDM_CHILD_RING *child;
+	ULONG64 sync_stamp;	// fallback counter when child rings are exhausted
 
 	RUXNWDDM_PAGES root;
 	RUXNWDDM_PAGES top;
@@ -194,12 +202,11 @@ struct pvg_mapper {
 	LIST_ENTRY exported;
 };
 
-// A surface: one block of device pages, contiguous and aligned to 16 KiB,
-// mapped into the process that made it, with a page that lists its device
-// pages one by one for the mapper. Shared by token as in ruxnpvg's
-// surface.c; the display's client imports the ones Windows scans out.
+// A surface: device pages (16 KiB chunks, not necessarily contiguous), mapped into the
+// process that made it with an MDL and listed one device page at a time for the mapper.
+// Shared by token as in ruxnpvg's surface.c; the display's client imports the ones Windows
+// scans out.
 struct pvg_surface {
-	RUXNWDDM_PAGES memory;
 	RUXNWDDM_PAGES list;
 	PMDL mdl;
 	PVOID user;		// where it is mapped in the maker, or NULL
@@ -210,6 +217,8 @@ struct pvg_surface {
 	ULONG width;
 	ULONG height;
 	ULONG pitch;
+	ULONG format;		// PVG_FORMAT_* ("BGRA" or "RGhA")
+	ULONG pixel_bytes;	// 4 or 8
 	ULONG64 bytes;		// a whole number of device pages
 	ULONG id;		// the mapping id, 0 while not mapped
 	LIST_ENTRY link;	// on the mapper's mapped or held list while mapped
@@ -249,6 +258,22 @@ struct pvg_display {
 	// as it was when the screen is given back.
 	BOOLEAN bank_off;
 	ULONG bank[4];		// page, bytes, depth, mode
+
+	// Hardware cursor state synchronized between DxgkDdiSetPointer* and
+	// the copy worker (cursor_lock guards staging buffer and dirty flags).
+	KSPIN_LOCK cursor_lock;
+	ULONG *cursor_staging;
+	ULONG cursor_w;
+	ULONG cursor_h;
+	ULONG cursor_hot_x;
+	ULONG cursor_hot_y;
+	ULONG cursor_checksum;
+	INT cursor_x;
+	INT cursor_y;
+	BOOLEAN cursor_visible;
+	BOOLEAN cursor_glyph_dirty;
+	BOOLEAN cursor_show_dirty;
+	BOOLEAN cursor_pos_dirty;
 };
 
 // What the tasks have done, for the PVG_INFO escape. Bumped with
@@ -393,31 +418,50 @@ void pvg_mapper_irq(RUXNWDDM_PVG *pvg);
 void pvg_mapper_release(RUXNWDDM_PVG *pvg);
 void pvg_mapper_power_down(RUXNWDDM_PVG *pvg);
 
+#define PVG_FORMAT_BGRA		0x42475241u	// "BGRA"
+#define PVG_FORMAT_RGHA		0x52476841u	// "RGhA" (RGBA16Float)
+
 // pvg_surface.c
 NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
-			    struct pvg_surface **out);
+			    ULONG format, ULONG pixel_bytes, struct pvg_surface **out);
 NTSTATUS pvg_surface_export(RUXNWDDM_CLIENT *client, struct pvg_surface *surface,
 			    ULONG64 *token);
 NTSTATUS pvg_surface_import(RUXNWDDM_CLIENT *client, ULONG64 token, struct pvg_surface **out);
+NTSTATUS pvg_surface_hold_token(RUXNWDDM_PVG *pvg, ULONG64 token, struct pvg_surface **out);
 NTSTATUS pvg_surface_map_user(struct pvg_surface *surface);
 NTSTATUS pvg_surface_map(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
 void pvg_surface_release(RUXNWDDM_CLIENT *client, struct pvg_surface *surface);
+void pvg_surface_hold(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
+void pvg_surface_drop(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
 void pvg_surface_reap(RUXNWDDM_PVG *pvg);
 void pvg_surfaces_unmap_all(RUXNWDDM_PVG *pvg);
 void pvg_surface_forget(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
 
 // pvg_display.c
 void pvg_display_init(RUXNWDDM_PVG *pvg);
+void pvg_display_free(RUXNWDDM_PVG *pvg);
+NTSTATUS pvg_display_set_pointer_shape(RUXNWDDM_PVG *pvg, const DXGKARG_SETPOINTERSHAPE *args);
+NTSTATUS pvg_display_set_pointer_position(RUXNWDDM_PVG *pvg, const DXGKARG_SETPOINTERPOSITION *args);
+void pvg_display_flush_cursor(RUXNWDDM_PVG *pvg);
 NTSTATUS pvg_efb_read(RUXNWDDM_PVG *pvg, struct ruxnpvg_efb *out);
 NTSTATUS pvg_efb_off(RUXNWDDM_CLIENT *client, struct ruxnpvg_efb *out);
 NTSTATUS pvg_display_take(RUXNWDDM_CLIENT *client);
 NTSTATUS pvg_display_swap(RUXNWDDM_CLIENT *client, struct pvg_surface *surface,
 			  ULONG *swap_done);
 NTSTATUS pvg_display_release(RUXNWDDM_CLIENT *client);
+void pvg_display_poll_modes(RUXNWDDM_CLIENT *client);
 void pvg_display_file_closing(RUXNWDDM_CLIENT *client);
 void pvg_display_power_down(RUXNWDDM_PVG *pvg);
 void pvg_display_irq(RUXNWDDM_PVG *pvg, ULONG events);
 void pvg_display_dpc(RUXNWDDM_PVG *pvg);
 void pvg_display_info(RUXNWDDM_PVG *pvg, struct ruxnpvg_display_info *info);
+
+// pvg_kosm.c / pvg_kosm_ctx.c
+NTSTATUS kosm_start(RUXNWDDM_ADAPTER *a);
+void kosm_stop(RUXNWDDM_ADAPTER *a);
+void kosm_irq(struct _RUXNWDDM_KOSM *kosm);
+void kosm_dpc(struct _RUXNWDDM_KOSM *kosm);
+NTSTATUS kosm_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, void *data, UINT size);
+void kosm_device_close(RUXNWDDM_DEVICE *dev);
 
 #endif

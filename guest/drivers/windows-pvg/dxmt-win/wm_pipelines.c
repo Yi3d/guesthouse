@@ -18,6 +18,12 @@ obj_handle_t MTLDevice_newSamplerState(obj_handle_t dev, struct WMTSamplerInfo *
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_sampler(info);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	pvg_wire_sampler_init(&s);
 	s.min_filter = info->min_filter;
@@ -75,6 +81,12 @@ obj_handle_t MTLDevice_newDepthStencilState(obj_handle_t dev, const struct WMTDe
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_depth_stencil(info);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	pvg_wire_depth_stencil_init(&s);
 	s.compare = info->depth_compare_function;
@@ -134,6 +146,12 @@ obj_handle_t MTLDevice_newLibrary(obj_handle_t dev, obj_handle_t data, obj_handl
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_library(data, err_out);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	d = get(data, K_DATA);
 	if (!d) {
@@ -160,13 +178,21 @@ obj_handle_t MTLDevice_newLibrary(obj_handle_t dev, obj_handle_t data, obj_handl
 
 obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 {
-	static UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
+	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
 	struct object *l;
 	obj_handle_t h = 0;
-	uint32_t number;
-	size_t length;
+	uint32_t number = 0;
+	size_t length = 0;
+	struct memory lib_mem;
+	bool ok = false;
 
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_function(library, name);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	l = get(library, K_LIBRARY);
 	if (!l) {
@@ -176,10 +202,14 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 		uint32_t helper = wm_helper_function(name);
 
 		h = new_object(K_FUNCTION);
-		if (h && helper)
+		if (h && helper) {
 			objects[h].u.function.number = helper;
-		else if (h)
+		} else if (h) {
 			objects[h].u.function.placeholder = true;
+			if (name)
+				snprintf(objects[h].u.function.placeholder_name,
+					 sizeof(objects[h].u.function.placeholder_name), "%s", name);
+		}
 	} else if (l->u.library.function) {
 		h = new_object(K_FUNCTION);
 		if (h)
@@ -187,24 +217,48 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 	} else {
 		// A library holds one function; its name is not on the wire.
 		number = wm_take_number();
-		length = pvg_wire_function(description, sizeof(description), number, 0,
-					   (uint32_t)l->u.library.memory.length);
-		if (number && length &&
-		    create_object(number, RUXNPVG_OBJECT_FUNCTION, &l->u.library.memory, 0,
-				  description + PVG_WIRE_HEAD_FUNCTION, (ULONG)(length - PVG_WIRE_HEAD_FUNCTION))) {
-			l->u.library.function = number;
-			h = new_object(K_FUNCTION);
-			if (h)
-				objects[h].u.function.number = number;
+		lib_mem = l->u.library.memory;
+		length = number ? pvg_wire_function(description, sizeof(description), number, 0,
+						    (uint32_t)lib_mem.length)
+				: 0;
+		if (number && length) {
+			objects[library].references++;
+			LeaveCriticalSection(&lock);
+			ok = create_object(number, RUXNPVG_OBJECT_FUNCTION, &lib_mem, 0,
+					   description + PVG_WIRE_HEAD_FUNCTION,
+					   (ULONG)(length - PVG_WIRE_HEAD_FUNCTION));
+			EnterCriticalSection(&lock);
+			if (--objects[library].references == 0)
+				wm_destroy_object(library);
+			l = get(library, K_LIBRARY);
+			if (ok && l) {
+				if (l->u.library.function) {
+					wm_destroy_task_object(number);
+					h = new_object(K_FUNCTION);
+					if (h)
+						objects[h].u.function.number = l->u.library.function;
+				} else {
+					l->u.library.function = number;
+					h = new_object(K_FUNCTION);
+					if (h)
+						objects[h].u.function.number = number;
+				}
+			} else if (ok) {
+				wm_destroy_task_object(number);
+			}
 		}
 	}
 	LeaveCriticalSection(&lock);
 	return h;
 }
 
-static obj_handle_t placeholder(void)
+static obj_handle_t placeholder(const char *name)
 {
-	return new_object(K_PLACEHOLDER);
+	obj_handle_t h = new_object(K_PLACEHOLDER);
+
+	if (h && name && name[0])
+		snprintf(objects[h].u.placeholder_name, sizeof(objects[h].u.placeholder_name), "%s", name);
+	return h;
 }
 
 obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WMTComputePipelineInfo *info,
@@ -213,29 +267,46 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 	struct object *f;
 	obj_handle_t h = 0;
 
-	static UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
-	uint32_t number;
-	size_t length;
+	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
+	uint32_t number = 0, fn_number = 0;
+	size_t length = 0;
+	bool ok = false;
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_compute_pipeline(info, err_out);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	f = get(info->compute_function, K_FUNCTION);
 	if (f && f->u.function.placeholder) {
-		h = placeholder();
+		h = placeholder(f->u.function.placeholder_name);
 	} else if (!f || !f->u.function.number) {
 		set_error(err_out, "newComputePipelineState: no function");
 	} else {
 		// Operation 11 with the function's number, a state object as the
 		// render pipeline is; the threads of a group come with each
 		// dispatch's pipeline setting (translate_blit.c).
+		fn_number = f->u.function.number;
 		number = wm_take_number();
-		length = pvg_wire_compute_pipeline(description, sizeof(description), number, f->u.function.number);
-		if (number && length &&
-		    create_object(number, RUXNPVG_OBJECT_STATE, NULL, 0, description, (ULONG)length)) {
+		length = number ? pvg_wire_compute_pipeline(description, sizeof(description), number, fn_number) : 0;
+		if (number && length) {
+			objects[info->compute_function].references++;
+			LeaveCriticalSection(&lock);
+			ok = create_object(number, RUXNPVG_OBJECT_STATE, NULL, 0, description, (ULONG)length);
+			EnterCriticalSection(&lock);
+			if (--objects[info->compute_function].references == 0)
+				wm_destroy_object(info->compute_function);
+		}
+		if (ok) {
 			h = new_object(K_COMPUTE_PIPELINE);
 			if (h)
 				objects[h].u.pipeline.number = number;
+			else
+				wm_destroy_task_object(number);
 		} else {
 			set_error(err_out, "newComputePipelineState: the device's object not made");
 		}
@@ -247,41 +318,49 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMTRenderPipelineInfo *info,
 					      obj_handle_t *err_out)
 {
-	static UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
-	static struct pvg_wire_render_pipeline pipeline;
+	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
+	struct pvg_wire_render_pipeline pipeline;
 	struct object *vertex, *fragment;
 	obj_handle_t h = 0;
-	bool blending = false;
-	uint32_t number;
-	size_t length;
+	bool blending = false, ok = false;
+	uint32_t number = 0;
+	size_t length = 0;
 	unsigned i;
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_render_pipeline(info, err_out);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	vertex = get(info->vertex_function, K_FUNCTION);
 	fragment = info->fragment_function ? get(info->fragment_function, K_FUNCTION) : NULL;
 	if (vertex && vertex->u.function.placeholder) {
-		h = placeholder();
+		h = placeholder(vertex->u.function.placeholder_name);
 		goto out;
 	}
-	if (!vertex || !fragment || fragment->u.function.placeholder || !info->rasterization_enabled ||
+	if (!vertex || (fragment && fragment->u.function.placeholder) || !info->rasterization_enabled ||
 	    (info->raster_sample_count > 1 && info->raster_sample_count != 2 && info->raster_sample_count != 4 &&
 	     info->raster_sample_count != 8) ||
-	    info->alpha_to_coverage_enabled || info->logic_operation_enabled) {
-		set_error(err_out, "newRenderPipelineState: only a vertex and a fragment function of ours, "
-				   "1, 2, 4 or 8 samples, no alpha to coverage or logic operation");
+	    info->logic_operation_enabled) {
+		set_error(err_out, "newRenderPipelineState: only a vertex and optional fragment function of ours, "
+				   "1, 2, 4 or 8 samples, no logic operation");
 		goto out;
 	}
+	if (info->alpha_to_coverage_enabled)
+		note_once("render pipeline alpha-to-coverage: ignored");
 	pvg_wire_render_pipeline_init(&pipeline);
 	pipeline.vertex_function = vertex->u.function.number;
-	pipeline.fragment_function = fragment->u.function.number;
+	pipeline.fragment_function = fragment ? fragment->u.function.number : 0;
 	for (i = 0; i < PVG_WIRE_MOST_COLOURS; i++) {
 		const struct WMTColorAttachmentBlendInfo *c = &info->colors[i];
 
 		if (!c->pixel_format)
 			continue;
-		pipeline.colours[i].format = c->pixel_format;
+		pipeline.colours[i].format = wm_base_format(c->pixel_format);
 		pipeline.colours[i].write_mask = c->write_mask;
 		// Blending as the attachment describes it: Metal's factors and
 		// operations, which winemetal.h numbers as Metal does.
@@ -302,13 +381,26 @@ obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMT
 	pipeline.depth_format = wm_depth_format(info->depth_pixel_format);
 	pipeline.stencil_format = wm_stencil_format(info->stencil_pixel_format);
 	number = wm_take_number();
-	length = pvg_wire_render_pipeline(description, sizeof(description), number, &pipeline);
-	if (number && length &&
-	    create_object(number, RUXNPVG_OBJECT_STATE, NULL, 0, description, (ULONG)length)) {
+	length = number ? pvg_wire_render_pipeline(description, sizeof(description), number, &pipeline) : 0;
+	if (number && length) {
+		objects[info->vertex_function].references++;
+		if (fragment)
+			objects[info->fragment_function].references++;
+		LeaveCriticalSection(&lock);
+		ok = create_object(number, RUXNPVG_OBJECT_STATE, NULL, 0, description, (ULONG)length);
+		EnterCriticalSection(&lock);
+		if (--objects[info->vertex_function].references == 0)
+			wm_destroy_object(info->vertex_function);
+		if (fragment && --objects[info->fragment_function].references == 0)
+			wm_destroy_object(info->fragment_function);
+	}
+	if (ok) {
 		h = new_object(K_RENDER_PIPELINE);
 		if (h) {
 			objects[h].u.pipeline.number = number;
 			objects[h].u.pipeline.blending = blending;
+		} else {
+			wm_destroy_task_object(number);
 		}
 	} else {
 		set_error(err_out, "newRenderPipelineState: the object was not made");
@@ -351,6 +443,12 @@ obj_handle_t MTLDevice_newSharedEvent(obj_handle_t dev)
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_shared_event();
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	h = new_object(K_EVENT);
 	LeaveCriticalSection(&lock);
@@ -363,6 +461,12 @@ uint64_t MTLSharedEvent_signaledValue(obj_handle_t event)
 	uint64_t v;
 
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		v = wm_kosm_shared_event_value(event);
+		LeaveCriticalSection(&lock);
+		return v;
+	}
 	EnterCriticalSection(&lock);
 	e = get(event, K_EVENT);
 	v = e ? e->u.event.value : 0;
@@ -373,6 +477,12 @@ uint64_t MTLSharedEvent_signaledValue(obj_handle_t event)
 void MTLSharedEvent_signalValue(obj_handle_t event, uint64_t value)
 {
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		wm_kosm_shared_event_signal(event, value);
+		LeaveCriticalSection(&lock);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	set_event_value(event, value);
 	LeaveCriticalSection(&lock);
@@ -380,9 +490,60 @@ void MTLSharedEvent_signalValue(obj_handle_t event, uint64_t value)
 
 bool MTLSharedEvent_waitUntilSignaledValue(obj_handle_t event, uint64_t value, uint64_t timeout)
 {
+	struct object *e;
+	ULONGLONG start = GetTickCount64();
+	bool ok;
+
 	CALLED();
-	(void)timeout;
-	return MTLSharedEvent_signaledValue(event) >= value;
+	if (wm_kosm_on) {
+		uint32_t slot = 0;
+		uint64_t cur = 0;
+		bool valid;
+
+		EnterCriticalSection(&lock);
+		valid = wm_kosm_shared_event_lookup(event, &slot, &cur);
+		LeaveCriticalSection(&lock);
+		if (!valid)
+			return false;
+		if (cur >= value)
+			return true;
+		if (timeout == 0)
+			return false;
+		return wm_kosm_wait_event(slot, value, timeout);
+	}
+	EnterCriticalSection(&lock);
+	for (;;) {
+		e = get(event, K_EVENT);
+		if (!e) {
+			ok = false;
+			break;
+		}
+		if (e->u.event.value >= value) {
+			ok = true;
+			break;
+		}
+		if (!wm_own_ring || timeout == 0) {
+			ok = false;
+			break;
+		}
+		DWORD wait_ms = INFINITE;
+		if (timeout != ~0ULL) {
+			ULONGLONG elapsed = GetTickCount64() - start;
+			if (elapsed >= timeout) {
+				ok = false;
+				break;
+			}
+			ULONGLONG rem = timeout - elapsed;
+			wait_ms = rem > 0xffffffffULL ? INFINITE : (DWORD)rem;
+		}
+		if (!SleepConditionVariableCS(&retire_cv, &lock, wait_ms) &&
+		    GetLastError() == ERROR_TIMEOUT) {
+			ok = (e = get(event, K_EVENT)) && e->u.event.value >= value;
+			break;
+		}
+	}
+	LeaveCriticalSection(&lock);
+	return ok;
 }
 
 void MTLSharedEvent_setWin32EventAtValue(obj_handle_t event, obj_handle_t listener, void *nt_event_handle,
@@ -392,6 +553,12 @@ void MTLSharedEvent_setWin32EventAtValue(obj_handle_t event, obj_handle_t listen
 
 	CALLED();
 	(void)listener;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		wm_kosm_shared_event_bind_win32(event, nt_event_handle, at_value);
+		LeaveCriticalSection(&lock);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	e = get(event, K_EVENT);
 	if (!e) {
@@ -444,6 +611,12 @@ obj_handle_t MTLDevice_newFence(obj_handle_t dev)
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_fence();
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	h = new_object(K_FENCE);
 	LeaveCriticalSection(&lock);

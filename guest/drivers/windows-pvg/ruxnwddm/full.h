@@ -14,6 +14,8 @@
 typedef struct _RUXNWDDM_ADAPTER RUXNWDDM_ADAPTER;
 typedef struct _RUXNWDDM_DEVICE RUXNWDDM_DEVICE;
 struct _RUXNWDDM_CLIENT;
+struct _RUXNWDDM_KOSM;
+struct _RUXNWDDM_KOSM_CTX;
 struct pvg_surface;
 
 // An allocation as created, or as one device opened it.
@@ -36,6 +38,7 @@ struct _RUXNWDDM_DEVICE {
 	HANDLE runtime_handle;
 	// Its task's client, made at its first task escape (pvg_client.c).
 	struct _RUXNWDDM_CLIENT *volatile client;
+	struct _RUXNWDDM_KOSM_CTX *volatile kosm_ctx;
 };
 
 typedef struct _RUXNWDDM_CONTEXT {
@@ -81,6 +84,7 @@ typedef struct _RUXNWDDM_FLIP {
 	KDPC dpc;
 	PEX_TIMER high_res_timer;	// one-shot, re-armed against next_due (flip.c)
 	LONGLONG next_due;		// the next vertical blank, in interrupt time (100 ns)
+	volatile LONG rate_reset;	// refresh rate changed; re-seed next_due on next tick
 	ULONG64 vsyncs_late;		// callbacks a period or more late
 	ULONG64 vsyncs_resynced;	// times the schedule was moved on
 	KEVENT copy_wake;
@@ -95,6 +99,8 @@ typedef struct _RUXNWDDM_FLIP {
 	PKTHREAD thread;
 	ULONG64 vsyncs;
 	ULONG64 flips;
+	volatile LONG immediate_pending;	// FlipImmediate requested swap from DIRQL
+	volatile LONG64 last_swap_done_it;	// KeQueryInterruptTime when EVENT_SWAP_DONE fired
 } RUXNWDDM_FLIP;
 
 // GPU virtual page to guest page, for the few pages that hold fences.
@@ -174,6 +180,8 @@ void ruxnwddm_alloc_listed(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al);
 void ruxnwddm_alloc_unlisted(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al);
 struct ruxnwddm_escape_allocations;
 void ruxnwddm_alloc_list_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_allocations *out);
+struct ruxnwddm_escape_my_surfaces;
+void ruxnwddm_my_surfaces_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_my_surfaces *out);
 
 // allocation.c
 NTSTATUS ruxnwddm_create_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEALLOCATION *args);
@@ -207,6 +215,7 @@ NTSTATUS ruxnwddm_calibrate_clock(DXGKARG_CALIBRATEGPUCLOCK *args);
 
 // flip.c
 NTSTATUS ruxnwddm_flip_start(RUXNWDDM_ADAPTER *a);
+void ruxnwddm_flip_rate_changed(RUXNWDDM_ADAPTER *a);
 void ruxnwddm_flip_power(RUXNWDDM_ADAPTER *a, BOOLEAN on);
 void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a);
 NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPNSOURCEADDRESS *args);

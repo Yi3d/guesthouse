@@ -125,22 +125,41 @@ static UINT surface_width(const struct WMTTextureInfo *info)
 
 bool wm_surface_wanted(const struct WMTTextureInfo *info)
 {
+	uint32_t fmt = wm_base_format(info->pixel_format);
+
 	return request.pending && info->type == WMTTextureType2D && info->width == request.width &&
 	       info->height == request.height &&
-	       (info->pixel_format == WMTPixelFormatBGRA8Unorm ||
-		info->pixel_format == WMTPixelFormatBGRA8Unorm_sRGB || one_byte(info->pixel_format) ||
-		info->pixel_format == WMTPixelFormatRGBA8Unorm || info->pixel_format == WMTPixelFormatRGBA8Unorm_sRGB);
+	       (fmt == WMTPixelFormatBGRA8Unorm || fmt == WMTPixelFormatBGRA8Unorm_sRGB ||
+		one_byte(fmt) || fmt == WMTPixelFormatRGBA8Unorm ||
+		fmt == WMTPixelFormatRGBA8Unorm_sRGB || fmt == WMTPixelFormatRGB10A2Unorm ||
+		fmt == WMTPixelFormatRGB10A2Uint || fmt == WMTPixelFormatBGR10A2Unorm ||
+		fmt == WMTPixelFormatRGBA16Float);
+}
+
+bool wm_surface_kosm_wanted(const struct WMTTextureInfo *info)
+{
+	uint32_t fmt;
+
+	if (!wm_surface_wanted(info))
+		return false;
+	fmt = wm_base_format(info->pixel_format);
+	if (fmt == WMTPixelFormatBGRA8Unorm || fmt == WMTPixelFormatBGRA8Unorm_sRGB ||
+	    fmt == WMTPixelFormatRGBA8Unorm || fmt == WMTPixelFormatRGBA8Unorm_sRGB ||
+	    fmt == WMTPixelFormatRGB10A2Unorm || fmt == WMTPixelFormatBGR10A2Unorm)
+		return true;
+	memset(&request, 0, sizeof(request));
+	return false;
 }
 
 // A new surface of this process's, `width` pixels wide, exported: its
 // handle and token.
-static bool new_surface(UINT width, ULONG *handle, ULONG64 *token)
+static bool new_surface(UINT width, ULONG extra_flags, ULONG *handle, ULONG64 *token)
 {
 	struct ruxnpvg_bo_create bo;
 	struct ruxnpvg_surface_export exp;
 
 	memset(&bo, 0, sizeof(bo));
-	bo.flags = RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU;
+	bo.flags = RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU | extra_flags;
 	bo.width = width;
 	bo.height = request.height;
 	if (!wm_control("surface_create", RUXNPVG_IOCTL_BO_CREATE, &bo, sizeof(bo), &bo, sizeof(bo)))
@@ -200,6 +219,36 @@ static uint32_t surface_view(uint32_t texture, uint32_t format, uint64_t *id)
 	return number;
 }
 
+// Acquires or imports a PVG surface for the current thread's pending
+// RuxnSurfaceNext / RuxnSurfaceImportNext request, returning its handle and token.
+bool wm_surface_pvg_acquire(const struct WMTTextureInfo *info, ULONG *handle_out, ULONG64 *token_out)
+{
+	ULONG handle = 0;
+	ULONG64 token = request.token;
+	bool ok;
+
+	*handle_out = 0;
+	*token_out = 0;
+	// The request's token is cleared before anything can fail, and the
+	// import is handed the one it asked for (run rn8: it read the cleared
+	// one, and every import went to the kernel as token 0).
+	request.pending = false;
+	request.token = 0;
+	ok = request.import ? imported_surface(token, surface_width(info), &handle) :
+			      new_surface(surface_width(info),
+					  wm_base_format(info->pixel_format) == WMTPixelFormatRGBA16Float
+						  ? RUXNPVG_BO_RGBA16F : 0,
+					  &handle, &token);
+	if (!ok)
+		return false;
+	request.token = token;
+	*handle_out = handle;
+	*token_out = token;
+	if (handle <= RUXNPVG_MAX_SURFACES)
+		handle_refs[handle]++;
+	return true;
+}
+
 // The texture's object number, or 0; the view's number and resource id
 // (both 0 if it has none). Under winemetal's lock.
 uint32_t wm_surface_texture(const struct WMTTextureInfo *info, uint32_t *view, uint64_t *resource_id,
@@ -208,25 +257,17 @@ uint32_t wm_surface_texture(const struct WMTTextureInfo *info, uint32_t *view, u
 	static UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
 	struct pvg_wire_texture texture;
 	ULONG handle = 0;
-	ULONG64 token = request.token;
+	ULONG64 token = 0;
 	uint32_t number;
 	size_t length;
-	bool ok;
 
 	*view = 0;
 	*resource_id = 0;
 	*handle_out = 0;
-	// The request's token is cleared before anything can fail, and the
-	// import is handed the one it asked for (run rn8: it read the cleared
-	// one, and every import went to the kernel as token 0).
-	request.pending = false;
-	request.token = 0;
-	ok = request.import ? imported_surface(token, surface_width(info), &handle) :
-			      new_surface(surface_width(info), &handle, &token);
-	if (!ok)
+	if (!wm_surface_pvg_acquire(info, &handle, &token))
 		return 0;
 	pvg_wire_texture_init(&texture);
-	texture.format = info->pixel_format;
+	texture.format = wm_base_format(info->pixel_format);
 	texture.width = info->width;
 	texture.height = info->height;
 	texture.usage = USAGE_TARGET_AND_READ;
@@ -240,17 +281,12 @@ uint32_t wm_surface_texture(const struct WMTTextureInfo *info, uint32_t *view, u
 		// The surface handle is given back, as when the texture goes (run
 		// rn74: each failed texture kept one, and a resized window's
 		// retries used them all up).
-		if (handle && handle <= RUXNPVG_MAX_SURFACES) {
-			handle_refs[handle]++;
-			wm_surface_release(handle);
-		}
+		request.token = 0;
+		wm_surface_release(handle);
 		return 0;
 	}
-	request.token = token;
 	*handle_out = handle;
-	if (handle <= RUXNPVG_MAX_SURFACES)
-		handle_refs[handle]++;
-	*view = surface_view(number, info->pixel_format, resource_id);
+	*view = surface_view(number, wm_base_format(info->pixel_format), resource_id);
 	pvg_log("surface texture %u: %ux%u, surface %lu, token %016llx (%s), view %u, resource id %llu", number,
 		info->width, info->height, handle, (unsigned long long)token,
 		request.import ? "imported" : "made here", *view, (unsigned long long)*resource_id);

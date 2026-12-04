@@ -3,6 +3,7 @@
 //! The machine's settings and the state of the PC go in, and [`VmPlan::qemu_command`] gives the words
 //! to run. The order of devices is what the guest has already seen, so it must not change.
 
+mod agent_port;
 mod amd;
 mod android;
 mod arguments;
@@ -16,21 +17,25 @@ mod nic;
 mod own_linux;
 mod passt_age;
 mod qemu_jail;
+mod remote_view_forward;
 mod serial;
 mod standalone;
 mod throwaway;
 mod tpm_jail;
 mod ubuntu;
 
+pub use agent_port::{AGENT_CHARDEV, AGENT_PORT_NAME, AGENT_SOCKET};
 pub use amd::{AmdBoot, RENDER_SERVER};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
 pub use disk_node::names_disk_file;
+pub use drives::names_system_drive;
 pub use macos::{MacosBoot, MacosCard, UDMABUF};
 pub use nic::{
     PASST_PID_FILE, only_through_probe_words, passt_probe_words, picked_port_forward, picked_udp_port_forward,
 };
 pub use passt_age::PasstAge;
 pub use qemu_jail::{PASST_FD, PID_FILE, TAP_FD};
+pub use remote_view_forward::{REMOTE_VIEW_PORT_FILE, note_passt_remote_view_port, passt_remote_view_port};
 pub use serial::SERIAL_FD;
 pub use standalone::memory_files_in;
 pub use throwaway::{THROWAWAY_FDS, THROWAWAY_MARK, throwaway_disk};
@@ -42,7 +47,7 @@ use crate::firmware::Firmware;
 use crate::gpu_identity::{PciIdentity, shown_identity};
 use crate::jailing::LAUNCHER;
 use crate::linux::card::ForwardedCard;
-use crate::machine::{Drive, Kind, Machine};
+use crate::machine::{Drive, ExtraDisk, Kind, Machine};
 use crate::network::{Forward, Mode};
 use crate::only_through::{OnlyThrough, dns_now};
 use guesthouse_daemon::memory_files::MemoryFiles;
@@ -160,12 +165,22 @@ pub struct VmPlan {
     /// helper. Every Windows machine has it from its start, so its remote view can be switched on while
     /// it runs; nothing but this PC can reach it. QEMU picks the port, and its monitor says which.
     pub remote_view_forward: bool,
+    /// The loopback port passt forwards the guest's remoteman port from, when passt carries the remote
+    /// view's forward rather than QEMU: for a Windows machine on passt. See `remote_view_forward.rs`.
+    pub remote_view_passt_port: Option<u16>,
     pub cores: u32,
     pub ram: String,
     pub screen: String,
+    /// The disk image. Empty for a machine that starts from `system_drive`.
     pub disk: String,
-    /// The disk is on an NVMe controller, not the SATA one.
+    /// The drive of this PC the guest starts from in place of a disk image, which the app opens and
+    /// hands to QEMU as it does `drives`.
+    pub system_drive: Option<Drive>,
+    /// The disk is on an NVMe controller, not the SATA one. A system drive is on the one its kind of
+    /// drive has on the PC, as the Windows on it knows only that: see [`crate::system_drive::Shape`].
     pub nvme: bool,
+    /// What the disk's device adds for a system drive's sectors, if they aren't the plain ones.
+    pub disk_sectors: String,
     pub vars: String,
     /// The folder of the machine's virtual TPM.
     pub tpm: Option<PathBuf>,
@@ -179,6 +194,10 @@ pub struct VmPlan {
     /// The host's drives the guest has. The app opens each and hands it to QEMU: see
     /// [`crate::host_drives::OpenDrives`].
     pub drives: Vec<Drive>,
+    /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`.
+    pub extra_disks: Vec<ExtraDisk>,
+    /// An ISO mounted on `cd0` (`ahci.1`) for a GPU machine after installation.
+    pub mounted_iso: Option<String>,
     pub share_program: PathBuf,
     /// The jail's launcher, which also starts passt for a machine held to one interface that has no
     /// jail around QEMU.
@@ -242,6 +261,9 @@ impl VmPlan {
     pub fn new(context: &Context, machine: &Machine, boot: Boot, slot: Slot, vram_gib: u32) -> Self {
         let run_folder = context.paths.run_folder(slot);
         let drives = Self::drives_for(machine, &boot);
+        let extra_disks = Self::extra_disks_for(machine, &boot);
+        let mounted_iso = (boot == Boot::Gpu && !machine.installing && !machine.iso.is_empty())
+            .then(|| machine.iso.clone());
         let tools = context.paths.store.join("iso/tools.iso");
         let nat = machine.network_mode == Mode::Nat;
         let only_through = if nat { OnlyThrough::read(&machine.only_through) } else { None };
@@ -260,6 +282,7 @@ impl VmPlan {
             None => None,
         };
         let mac = card_address(context, machine, &boot);
+        let shape = machine.system_drive.as_ref().map(|drive| crate::system_drive::Shape::of(context, drive));
         Self {
             boot,
             slot,
@@ -270,6 +293,9 @@ impl VmPlan {
             files_forward: machine.kind == crate::machine::Kind::Windows,
             app_windows_forward: crate::app_windows::is_on(context, machine),
             remote_view_forward: machine.kind == crate::machine::Kind::Windows,
+            remote_view_passt_port: (machine.kind == crate::machine::Kind::Windows && passt)
+                .then(remote_view_forward::free_loopback_udp_port)
+                .flatten(),
             cores: machine.cores,
             ram: format!("{}G", machine.ram_gib),
             // Its device takes any size, where the VGA only has the firmware's.
@@ -278,8 +304,10 @@ impl VmPlan {
             } else {
                 machine.basic_screen().to_owned()
             },
-            disk: machine.disk.clone(),
-            nvme: machine.nvme,
+            disk: if machine.system_drive.is_some() { String::new() } else { machine.disk.clone() },
+            system_drive: machine.system_drive.clone(),
+            nvme: shape.map_or(machine.nvme, |shape| shape.nvme),
+            disk_sectors: shape.map(|shape| shape.sector_words()).unwrap_or_default(),
             vars: machine.vars.clone(),
             tpm: machine.tpm.then(|| machine.tpm_folder(context)),
             pin: None,
@@ -293,6 +321,8 @@ impl VmPlan {
             },
             share_read_only: machine.share_read_only,
             drives,
+            extra_disks,
+            mounted_iso,
             share_program: context.paths.binary(SHARE_PROGRAM),
             launcher: context.paths.binary(LAUNCHER),
             vram: (vram_gib > 0).then(|| format!("{vram_gib}G")),
@@ -387,6 +417,10 @@ fn host_resolver() -> Option<String> {
 }
 
 #[cfg(test)]
+mod extra_disk_tests;
+#[cfg(test)]
 mod passt_run_tests;
+#[cfg(test)]
+mod system_drive_tests;
 #[cfg(test)]
 mod tests;

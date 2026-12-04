@@ -6,15 +6,18 @@ members = [
     "windows/app",
     "windows/hcs",
     "windows/host",
+    "windows/screen",
     "windows/service",
     "windows/setup",
     "mac/host",
     "mac/pvg-host",
     "mac/pvg-sys",
+    "guest/linux/presenter",
     "guest/nvapi-shim",
     "guest/p9",
     "guest/scripts",
     "guest/share",
+    "guest/windows/screen-helper",
     "tools/card-check",
     "tools/hcs-boot",
 ]
@@ -34,12 +37,14 @@ default-members = [
     "shared/carry",
     "shared/catalog",
     "linux/clock-helper",
+    "shared/clipboard",
     "shared/control",
     "linux/core",
     "linux/daemon",
     "linux/daemon-shell",
     "shared/download",
     "linux/frame-socket",
+    "shared/frames",
     "shared/guest-names",
     "guest/scripts",
     "windows/hcs",
@@ -49,6 +54,7 @@ default-members = [
     "windows/setup",
     "shared/jail",
     "linux/messages",
+    "guest/linux/presenter",
     "guest/p9",
     "shared/recipes",
     "shared/relay",
@@ -61,6 +67,7 @@ default-members = [
     "shared/snapshot",
     "shared/start-checks",
     "guest/share",
+    "guest/windows/screen-helper",
     "shared/state",
     "windows/service",
     "linux/transport",
@@ -71,7 +78,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.13.3"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
@@ -90,6 +97,7 @@ guesthouse-daemon = { path = "linux/daemon" }
 guesthouse-daemon-shell = { path = "linux/daemon-shell" }
 guesthouse-app-core = { path = "linux/app-core" }
 guesthouse-frame-socket = { path = "linux/frame-socket" }
+guesthouse-frames-core = { path = "shared/frames" }
 guesthouse-sensors = { path = "linux/sensors" }
 guesthouse-settings-core = { path = "shared/settings" }
 guesthouse-snapshot-core = { path = "shared/snapshot" }
@@ -106,6 +114,7 @@ guesthouse-remote-view-core = { path = "shared/remote-view" }
 guesthouse-report-core = { path = "shared/report" }
 guesthouse-basics = { path = "shared/basics" }
 guesthouse-account-core = { path = "shared/account" }
+guesthouse-clipboard-core = { path = "shared/clipboard" }
 guesthouse-answers-core = { path = "shared/answers" }
 guesthouse-carry-core = { path = "shared/carry" }
 guesthouse-catalog-core = { path = "shared/catalog" }

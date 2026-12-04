@@ -3,10 +3,13 @@
 //! `guesthouse-host-windows`'s.
 
 mod collect;
+mod console_certificate;
 mod folder;
 mod pipe;
 mod scm;
 mod security;
+mod session;
+mod viewer;
 
 use crate::report_parts::{tail_file, without_refusals};
 use crate::requests::{Opened, Service, ViewSettings, Work, open_relay};
@@ -52,6 +55,7 @@ impl Work for HostWork {
         stop: Arc<AtomicBool>,
         ctl: GuestCtl,
     ) -> Result<(), String> {
+        console_certificate_before(&settings.name, sink.as_ref());
         boot::boot_with(settings, sink, stop, ctl)
     }
 
@@ -148,12 +152,40 @@ impl Work for HostWork {
         log(text);
     }
 
+    fn open_viewer(&self, id: &str, name: &str, linux: bool) -> Result<(), String> {
+        let opened = viewer::open(id, name, linux);
+        log(&format!(
+            "{name}'s viewer: {}",
+            opened.as_ref().map_or_else(|error| error.as_str(), |()| "started")
+        ));
+        opened
+    }
+
     fn end(&self, id: &str) {
         if let Some(machine) = ComputeSystem::open(id) {
             log(&format!("{id} was still running, with nothing watching it, so it's stopped."));
             if let Err(error) = machine.terminate() {
                 log(&format!("{id} couldn't be stopped: {error}"));
             }
+        }
+    }
+}
+
+/// Makes sure the certificate a machine's console is served with is there before the machine starts,
+/// as its worker process looks for it when a console first connects. A machine starts without it
+/// too: only its console doesn't open.
+fn console_certificate_before(id: &str, sink: &dyn Sink) {
+    match console_certificate::ensure() {
+        Ok(None) => {}
+        Ok(Some(made)) => {
+            log(&made);
+            sink.note(made);
+        }
+        Err(error) => {
+            log(&format!("{id}: the console's certificate couldn't be made: {error}"));
+            sink.problem(format!(
+                "Its console won't open this time, as the certificate Windows wants before it serves it couldn't be made: {error}"
+            ));
         }
     }
 }
@@ -179,6 +211,9 @@ guesthouse-service run [--machines FOLDER]
     Serves the app from this prompt, which must be elevated, until Ctrl+C.
 guesthouse-service service [--machines FOLDER]
     How the service manager starts it.
+guesthouse-service forget-certificate
+    Removes the certificate the service made for the machines' consoles, and its key, as
+    uninstalling does, from a prompt that must be elevated. It says what it did on its output.
 
 The machines are kept in %ProgramData%\\Guesthouse\\machines unless --machines names another
 folder. The service makes that folder its own, for the system and administrators only, so it
@@ -197,6 +232,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
     match word {
         "run" => run_here(root),
         "service" => scm::run(root),
+        "forget-certificate" if root.is_none() => forget_certificate(),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::FAILURE
@@ -238,6 +274,21 @@ fn run_here(root: Option<PathBuf>) -> ExitCode {
         GRACE.as_secs()
     );
     service.stop_all(GRACE);
+    ExitCode::SUCCESS
+}
+
+/// Removes the service's own console certificate, for the uninstaller, which reads what this prints.
+fn forget_certificate() -> ExitCode {
+    match console_certificate::forget() {
+        Ok(0) => println!("The service had no certificate of its own for the consoles."),
+        Ok(removed) => {
+            println!("Removed the service's {removed} certificate(s) for the consoles, and their keys.")
+        }
+        Err(error) => {
+            println!("{error}");
+            return ExitCode::FAILURE;
+        }
+    }
     ExitCode::SUCCESS
 }
 

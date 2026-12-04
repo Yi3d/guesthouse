@@ -44,10 +44,12 @@
 
 mod child;
 mod mapper;
+mod reasons;
 mod ring;
 mod shadow;
 #[cfg(test)]
 mod tests;
+mod traced;
 
 pub use shadow::{Mirror, Shadow};
 
@@ -107,6 +109,9 @@ pub enum Why {
     SurfaceDescription,
     EarlyIsOff,
     EarlyBlock,
+    /// A length shorter than the picture shown from the block, which the device reads whole for
+    /// every frame.
+    EarlyBlockShorterThanPicture,
     EarlyMode,
     TaskId,
     NoSuchTask,
@@ -156,6 +161,9 @@ impl fmt::Display for Why {
             Self::SurfaceDescription => "the surface described is no plain picture in the guest's memory",
             Self::EarlyIsOff => "the early framebuffer is off",
             Self::EarlyBlock => "the early framebuffer's block is not whole pages of the guest's memory",
+            Self::EarlyBlockShorterThanPicture => {
+                "the early framebuffer's block is shorter than the picture on show"
+            }
             Self::EarlyMode => "no picture of that size and depth fits the early framebuffer's block",
             Self::TaskId => "no id a task of that kind can have",
             Self::NoSuchTask => "no task with that id is defined",
@@ -376,6 +384,7 @@ struct Child {
     pages: Vec<u32>,
     /// How far the device has been told the guest has written.
     passed: u32,
+    stamp_cell: u32,
 }
 
 /// The early framebuffer's bank, as the device was told.
@@ -401,6 +410,7 @@ pub struct Guard {
     profile: &'static Profile,
     shadow: Shadow,
     mirror: Arc<Mutex<Mirror>>,
+    pub(crate) trace: Arc<crate::trace::Trace>,
     ring: Ring,
     kernel_task: Option<KernelTask>,
     user_tasks: BTreeMap<u32, UserTask>,
@@ -427,11 +437,12 @@ fn page_number(address: u64) -> u32 {
 impl Guard {
     /// A guard for a device over this guest's memory, which is shown `shadow` beside it.
     pub fn new(profile: &'static Profile, guest: &GuestMemory, shadow: Shadow) -> Self {
-        let mirror = Arc::new(Mutex::new(Mirror::new(profile, guest.clone(), shadow.clone())));
+        let mirror = Mirror::new(profile, guest.clone(), shadow.clone());
         Self {
             profile,
             shadow,
-            mirror,
+            trace: Arc::clone(&mirror.trace),
+            mirror: Arc::new(Mutex::new(mirror)),
             ring: Ring::default(),
             kernel_task: None,
             user_tasks: BTreeMap::new(),
@@ -461,6 +472,11 @@ impl Guard {
     /// interrupts for the guest calls [`Mirror::to_guest`] first.
     pub fn mirror(&self) -> Arc<Mutex<Mirror>> {
         Arc::clone(&self.mirror)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn trace_memory(&self) -> GuestMemory {
+        self.shadow.memory().clone()
     }
 
     fn mirror_now(&self) -> MutexGuard<'_, Mirror> {
@@ -620,12 +636,13 @@ impl Guard {
         } else if offset == registers.bytes {
             let whole_pages = value != 0 && u64::from(value).is_multiple_of(PAGE_BYTES);
             let holds_the_picture = early.picture_bytes <= u64::from(value);
-            if whole_pages && holds_the_picture && (early.page == 0 || block_is_the_guests(early.page, value))
-            {
+            if !whole_pages || (early.page != 0 && !block_is_the_guests(early.page, value)) {
+                Err(Why::EarlyBlock)
+            } else if !holds_the_picture {
+                Err(Why::EarlyBlockShorterThanPicture)
+            } else {
                 early.bytes = value;
                 Ok(())
-            } else {
-                Err(Why::EarlyBlock)
             }
         } else if offset == registers.depth {
             if value == shape.depth { Ok(()) } else { Err(Why::EarlyMode) }

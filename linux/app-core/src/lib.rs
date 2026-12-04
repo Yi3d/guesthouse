@@ -13,6 +13,7 @@
 pub mod account;
 pub mod actions;
 pub mod agent;
+pub mod agent_port;
 pub mod android_setup;
 pub mod app_windows;
 pub mod auto_snapshot;
@@ -32,6 +33,7 @@ pub mod driver_modes;
 pub mod duplicate;
 pub mod ending;
 pub mod export;
+pub mod extra_disks;
 pub mod failure;
 pub mod firmware;
 pub mod forwarded_input;
@@ -93,6 +95,7 @@ pub mod snapshot_state;
 pub mod snapshots;
 pub mod start_checks;
 pub mod stopped;
+pub mod system_drive;
 pub mod tasks;
 #[doc(hidden)]
 pub mod testing;

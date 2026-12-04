@@ -4,9 +4,11 @@ use guesthouse_backend::AdapterFacts;
 use std::time::Duration;
 
 const GIB: u64 = 1 << 30;
-/// The host's desktop keeps an eighth of the card, and never less than this.
+/// The host's desktop keeps an eighth of the card, and never less than this, but never more than
+/// half of it either.
 const HOST_SHARE: u64 = 8;
 const HOST_MINIMUM_GIB: u64 = 2;
+const HOST_MOST_PART: u64 = 2;
 
 /// How much memory the guest is told about, and may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,22 +17,45 @@ pub struct MemoryLimits {
     pub video_cap: Option<u64>,
     pub video_budget: u64,
     pub system_budget: u64,
+    /// The dedicated memory the guest is told the card has.
+    pub video_told: u64,
 }
 
 impl MemoryLimits {
+    /// The limits for a card with `video_cap` as the person's own cap, if they set one.
     pub fn new(facts: &AdapterFacts, video_cap: Option<u64>, guest_ram: u64) -> Self {
         Self {
             video_cap,
             video_budget: video_cap.unwrap_or_else(|| video_budget(facts.video_memory)),
             system_budget: guest_ram,
+            video_told: video_cap.unwrap_or(facts.video_memory),
         }
+    }
+
+    /// These limits held to the most the backend lets a guest take, if it sets a most. That most is
+    /// the guest's budget and hard limit, and the card keeps its real size in what the guest is told.
+    /// A cap the person set is the smaller of the two and is told as the card's size, as it always
+    /// was.
+    pub fn within_the_card(self, card: Option<u64>) -> Self {
+        let Some(card) = card else { return self };
+        let cap = self.video_cap.map_or(card, |asked| asked.min(card));
+        let video_told = if self.video_cap.is_some() { cap } else { self.video_told };
+        Self { video_cap: Some(cap), video_budget: cap, video_told, ..self }
     }
 }
 
-/// What a guest may use of a card with this much dedicated memory, in bytes.
+/// What a guest may use of a card with this much dedicated memory, in bytes. The 2 GiB the host
+/// keeps at the least would be all of a 2 GiB card, so a card that small keeps half for the host,
+/// and one under 2 GiB keeps nothing.
 pub fn video_budget(dedicated: u64) -> u64 {
+    (video_budget_gib(dedicated) * GIB).min(dedicated)
+}
+
+/// The same in whole GiB, which is how the app offers it as a cap.
+fn video_budget_gib(dedicated: u64) -> u64 {
     let card = dedicated.div_ceil(GIB);
-    card.saturating_sub((card / HOST_SHARE).max(HOST_MINIMUM_GIB)) * GIB
+    let host = (card / HOST_SHARE).max(HOST_MINIMUM_GIB).min(card / HOST_MOST_PART);
+    card - host
 }
 
 /// How a copy to the staging surface waits.
@@ -92,7 +117,70 @@ mod tests {
     }
 
     #[test]
-    fn a_tiny_card_leaves_nothing() {
-        assert_eq!(video_budget(GIB), 0);
+    fn a_card_of_four_gib_keeps_the_minimum_and_half() {
+        assert_eq!(video_budget(4 * GIB), 2 * GIB);
+    }
+
+    #[test]
+    fn a_card_of_two_or_three_gib_keeps_half_for_the_host() {
+        // A Radeon 610M's carve-out, as amdgpu reads it.
+        assert_eq!(video_budget(2_147_483_648), GIB);
+        assert_eq!(video_budget(3 * GIB), 2 * GIB);
+    }
+
+    #[test]
+    fn a_card_under_two_gib_is_the_guests() {
+        assert_eq!(video_budget(GIB), GIB);
+        assert_eq!(video_budget(512 << 20), 512 << 20);
+        assert_eq!(video_budget(0), 0);
+    }
+
+    #[test]
+    fn a_bigger_card_never_gives_less() {
+        let budgets: Vec<u64> = (0..=64).map(|gib| video_budget_gib(gib * GIB)).collect();
+        assert!(budgets.windows(2).all(|pair| pair[0] <= pair[1]), "{budgets:?}");
+    }
+
+    fn card(video_memory: u64) -> AdapterFacts {
+        use guesthouse_backend::Backend as _;
+        let facts = guesthouse_backend_standin::StandIn::new().facts().clone();
+        AdapterFacts { video_memory, ..facts }
+    }
+
+    fn limits(asked: Option<u64>, backend: Option<u64>) -> MemoryLimits {
+        MemoryLimits::new(&card(12 * GIB), asked, 16 * GIB).within_the_card(backend)
+    }
+
+    #[test]
+    fn a_backends_cap_is_the_budget_and_limit_but_the_card_keeps_its_size() {
+        let limits = limits(None, Some(8 * GIB));
+        assert_eq!((limits.video_cap, limits.video_budget), (Some(8 * GIB), 8 * GIB));
+        assert_eq!(limits.video_told, 12 * GIB);
+    }
+
+    #[test]
+    fn a_persons_cap_is_told_as_the_cards_size() {
+        let limits = limits(Some(4 * GIB), None);
+        assert_eq!(
+            (limits.video_cap, limits.video_budget, limits.video_told),
+            (Some(4 * GIB), 4 * GIB, 4 * GIB)
+        );
+    }
+
+    #[test]
+    fn a_persons_cap_and_a_backends_meet_at_the_smaller() {
+        let under = limits(Some(4 * GIB), Some(8 * GIB));
+        assert_eq!(
+            (under.video_cap, under.video_budget, under.video_told),
+            (Some(4 * GIB), 4 * GIB, 4 * GIB)
+        );
+        let over = limits(Some(10 * GIB), Some(8 * GIB));
+        assert_eq!((over.video_cap, over.video_budget, over.video_told), (Some(8 * GIB), 8 * GIB, 8 * GIB));
+    }
+
+    #[test]
+    fn with_no_cap_the_guest_is_told_the_whole_card() {
+        let limits = limits(None, None);
+        assert_eq!((limits.video_cap, limits.video_budget, limits.video_told), (None, 10 * GIB, 12 * GIB));
     }
 }

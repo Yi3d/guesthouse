@@ -14,9 +14,9 @@
 set -eu
 
 # A release sets these three, last of all, once its files are up. Until the first one they're empty.
-RELEASE_VERSION="0.13.3"
-PAYLOAD_SHA256="d77221b506d5ebc8ce9cec2df3bccbf4f3aef6a6a8ca904e688fdc7296cab5d0"
-SOURCE_SHA256="7487a85ebd2105af525799a5f5d1ee2cd547c0fe7c6272f2f799d70b059d20c0"
+RELEASE_VERSION="0.15.0"
+PAYLOAD_SHA256="9f6cb132c6f75fa3abcdf9132c682e0e56def4d458cc67c4eeb7bf3ac04a419c"
+SOURCE_SHA256="56b47c21e6d84e31ed8fd0a178b2f0b74514b3e2add5a2f73096744c6bb5e2e0"
 
 REPO_URL=https://github.com/ruxnlabs/guesthouse
 DISCORD_URL=https://discord.gg/rN3VARayZV

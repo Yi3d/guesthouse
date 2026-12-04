@@ -116,6 +116,22 @@ pub struct Drive {
     pub id: String,
 }
 
+const NOT_A_DRIVE_NAME: &str = "A drive must be one of the names under /dev/disk/by-id.";
+
+impl Drive {
+    /// The name is joined to a folder, so it must not lead out of it.
+    fn has_valid_id(&self) -> bool {
+        !matches!(self.id.as_str(), "" | "." | "..") && !self.id.contains('/')
+    }
+}
+
+/// One extra virtual disk (`qcow2`), attached beside the machine's main disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraDisk {
+    pub path: String,
+}
+
 /// Fields beyond the first three can be missing: older files don't have them, and each default keeps
 /// such a machine as it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +267,10 @@ pub struct Machine {
     /// an older build can still read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<Drive>,
+    /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`. Left out of
+    /// the file when empty, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_disks: Vec<ExtraDisk>,
     /// The files the disk is built on, nearest first, which a start checks the disk's header against.
     /// None for a disk that stands alone, which is every disk the app makes, and every machine from
     /// before this setting: a disk built on a file by hand has it recorded with `guesthouse-vm set`.
@@ -314,6 +334,12 @@ pub struct Machine {
     /// An app from before this setting refuses a file with it, so it can't write to the clean disk.
     #[serde(default, skip_serializing_if = "is_off")]
     pub throwaway: bool,
+    /// A drive of this PC that Windows starts from in place of the disk image, such as a Windows
+    /// that also boots on the PC itself. `disk` is then the image the machine goes back to when this
+    /// is cleared. Left out of the file when none. An app from before this setting refuses a file
+    /// with it, so it can't start the machine from that image instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_drive: Option<Drive>,
 }
 
 impl Machine {
@@ -360,6 +386,7 @@ impl Machine {
             gpu_maker: None,
             user: String::new(),
             drives: Vec::new(),
+            extra_disks: Vec::new(),
             backing_files: Vec::new(),
             window_speed_off: false,
             file_drop_off: false,
@@ -373,6 +400,7 @@ impl Machine {
             android_play: false,
             auto_snapshot: None,
             throwaway: false,
+            system_drive: None,
         }
     }
 
@@ -474,6 +502,18 @@ impl Machine {
     /// goes on the GPU where the guest can put it there, and stays on QEMU's display where it can't.
     pub fn own_linux_gpu(&self) -> bool {
         self.kind == Kind::Plain && self.linux_gpu
+    }
+
+    /// Refuses what only a disk image can have done to it, as `what` says, for a machine that starts
+    /// from a drive.
+    pub fn needs_disk_image(&self, what: &str) -> Result<()> {
+        match &self.system_drive {
+            Some(drive) => Err(Failure(format!(
+                "{} starts from the drive {}, not a disk image, so it can't {what}.",
+                self.name, drive.id
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Whether this plain machine holds Android.
@@ -616,23 +656,65 @@ impl Machine {
         found
     }
 
-    /// What is wrong with the list of drives, whatever the host has.
+    /// What is wrong with the list of drives and extra virtual disks, whatever the host has.
     fn drive_problems(&self) -> Vec<String> {
         let mut found = Vec::new();
         // Ubuntu's machine line has no AHCI controller to put them on.
         if self.kind == Kind::Linux && !self.drives.is_empty() {
             found.push("Drives are for Windows and plain machines.".to_owned());
         }
-        if self.drives.len() > MAX_DRIVES {
+        if (self.kind == Kind::Linux || self.android()) && !self.extra_disks.is_empty() {
+            found.push("Extra virtual disks are for Windows, plain, and macOS machines.".to_owned());
+        }
+        if self.drives.len() + self.extra_disks.len() > MAX_DRIVES {
             found.push(format!("A machine can have {MAX_DRIVES} drives at most."));
         }
         for (at, drive) in self.drives.iter().enumerate() {
-            // The name is joined to a folder, so it must not lead out of it.
-            if matches!(drive.id.as_str(), "" | "." | "..") || drive.id.contains('/') {
-                found.push("A drive must be one of the names under /dev/disk/by-id.".to_owned());
+            if !drive.has_valid_id() {
+                found.push(NOT_A_DRIVE_NAME.to_owned());
             } else if self.drives[..at].iter().any(|before| before.id == drive.id) {
                 found.push(format!("{} is given twice.", drive.id));
+            } else if self.system_drive.as_ref() == Some(drive) {
+                found.push(format!("{} is already its system drive.", drive.id));
             }
+        }
+        found.extend(self.system_drive_problems());
+        for (at, disk) in self.extra_disks.iter().enumerate() {
+            let path = Path::new(&disk.path);
+            if disk.path.is_empty() || !path.is_absolute() {
+                found.push(format!("{} must be a full path on this PC.", disk.path));
+            } else if disk.path == self.disk {
+                found.push(format!("{} is already this machine's main disk.", disk.path));
+            } else if self.extra_disks[..at].iter().any(|before| before.path == disk.path) {
+                found.push(format!("{} is attached twice.", disk.path));
+            }
+        }
+        found
+    }
+
+    /// What a machine that starts from a drive can't also be: anything that writes a new Windows to
+    /// its disk, or keeps what a run writes away from it.
+    fn system_drive_problems(&self) -> Vec<String> {
+        let Some(drive) = &self.system_drive else { return Vec::new() };
+        let mut found = Vec::new();
+        if !drive.has_valid_id() {
+            found.push(NOT_A_DRIVE_NAME.to_owned());
+        }
+        if self.kind != Kind::Windows {
+            found.push("A system drive is for Windows machines.".to_owned());
+        }
+        if self.installing {
+            found.push(
+                "A machine on a drive starts the Windows already there, and can't install one.".to_owned(),
+            );
+        }
+        if self.throwaway {
+            found.push(
+                "A machine on a drive can't be a throwaway, as what it writes goes to the drive.".to_owned(),
+            );
+        }
+        if !self.backing_files.is_empty() {
+            found.push("A machine on a drive has no disk image to be built on other files.".to_owned());
         }
         found
     }

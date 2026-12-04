@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Makes the five .deb files in the build VM (Ubuntu 26.04 or Debian 13), or on
+# Makes the six .deb files in the build VM (Ubuntu 26.04 or Debian 13), or on
 # the Ubuntu build-here.sh runs on, from what lib.sh's pvg_stage_inputs put in ~/pkg-in: the driver's
 # sources (driver/, uapi/), the Mesa install (stage/opt/pvg-mesa), this
 # folder's files (tools/), Mesa's licences (mesa-licences/), and the version
@@ -25,6 +25,31 @@ control() { if [ -f "$1/control.$system" ]; then echo "$1/control.$system"; else
 copyright() {
 	mkdir -p "$1/usr/share/doc/$2"
 	cp "$t/copyright/$2" "$1/usr/share/doc/$2/copyright"
+}
+# Usage: mesa_copyright DIR PACKAGE SOURCES LICENCES. Mesa's copyright: ours, then which
+# commit, then Mesa's licence page and every licence text of its licenses/ folder, as that
+# commit has them.
+mesa_copyright() {
+	copyright "$1" "$2"
+	(
+		printf '\nBuilt from: %s\n' "$(cat "$3")"
+		printf '\nMesa'"'"'s docs/license.rst:\n\n'
+		cat "$4/docs/license.rst"
+		find "$4/licenses" -type f | sort | while read -r f; do
+			printf '\n\nMesa'"'"'s licenses/%s:\n\n' "${f#"$4"/licenses/}"
+			cat "$f"
+		done
+	) >> "$1/usr/share/doc/$2/copyright"
+}
+# Usage: shlib_depends LIBDIR. The libraries of the system's that the libraries in LIBDIR
+# link, as dpkg-shlibdeps finds them.
+shlib_depends() {
+	mkdir -p "$work/shlib/debian"
+	printf 'Source: pvg-mesa\n\nPackage: pvg-mesa\nArchitecture: arm64\n' > "$work/shlib/debian/control"
+	# The libraries' names have no spaces.
+	# shellcheck disable=SC2046
+	(cd "$work/shlib" && dpkg-shlibdeps -O -l"$1" --ignore-missing-info $(find "$1" -type f -name "*.so*") 2>/dev/null |
+		sed -n 's/^shlibs:Depends=//p')
 }
 
 # pvg-dkms: the sources in /usr/src/pvg-VERSION, as DKMS wants them.
@@ -59,42 +84,68 @@ cp "$t/mesa-pkg/egl-vendor" "$m/usr/lib/pvg-mesa/egl-vendor"
 chmod 755 "$m/usr/lib/pvg-mesa/egl-vendor"
 cp "$t/mesa-pkg/71-pvg-mesa.rules" "$m/usr/lib/udev/rules.d/"
 for s in postinst prerm; do cp "$t/mesa-pkg/$s" "$m/DEBIAN/$s"; chmod 755 "$m/DEBIAN/$s"; done
-ln -s /opt/pvg-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json \
-	"$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json"
+# The Vulkan driver file in the loader's folders names route.c's library,
+# which sends each program to the device's driver or Kosmodrom's, as
+# /etc/guesthouse/graphics.conf says (the Mac app's choice at boot,
+# guesthouse-graphics.service); /opt/pvg-mesa's own file names the device's.
+cc -O2 -Wall -Wextra -fPIC -shared -pthread -Wl,-soname,libvulkan_route.so \
+	-o "$m/usr/lib/pvg-mesa/libvulkan_route.so" "$t/mesa-pkg/route.c" -ldl
+sed 's|"library_path" *: *"[^"]*"|"library_path": "/usr/lib/pvg-mesa/libvulkan_route.so"|' \
+	"$m/opt/pvg-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+	> "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json"
+grep -q libvulkan_route "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json" ||
+	{ echo "vm-debs: no library_path in pvg-mesa's Vulkan driver file"; exit 1; }
+cp "$t/mesa-pkg/graphics.conf" "$m/etc/guesthouse/graphics.conf"
+cp "$t/mesa-pkg/graphics-from-mac" "$m/usr/lib/pvg-mesa/"
+chmod 755 "$m/usr/lib/pvg-mesa/graphics-from-mac"
+mkdir -p "$m/usr/lib/systemd/system/multi-user.target.wants"
+cp "$t/mesa-pkg/guesthouse-graphics.service" "$m/usr/lib/systemd/system/"
+ln -s ../guesthouse-graphics.service "$m/usr/lib/systemd/system/multi-user.target.wants/"
 ln -s /opt/pvg-mesa/lib/gbm/dri_gbm.so "$m/usr/lib/aarch64-linux-gnu/gbm/pvg_gbm.so"
 cp "$t/mesa-pkg/mesa.env" "$m/etc/guesthouse/mesa.env"
 mkdir -p "$m/opt/pvg-mesa/share/drirc.d"
 cp "$in/drirc/"*.conf "$m/opt/pvg-mesa/share/drirc.d/"
-# The libraries of Ubuntu's that ours link, as dpkg-shlibdeps finds them.
-mkdir -p "$work/shlib/debian"
-printf 'Source: pvg-mesa\n\nPackage: pvg-mesa\nArchitecture: arm64\n' > "$work/shlib/debian/control"
-libs=$(find "$m/opt/pvg-mesa/lib" -type f -name "*.so*")
-depends=$(cd "$work/shlib" && dpkg-shlibdeps -O -l"$m/opt/pvg-mesa/lib" --ignore-missing-info $libs 2>/dev/null |
-	sed -n 's/^shlibs:Depends=//p')
+# The libraries of Ubuntu's that ours link.
+depends=$(shlib_depends "$m/opt/pvg-mesa/lib")
 [ -n "$depends" ] || { echo "vm-debs: dpkg-shlibdeps found nothing"; exit 1; }
 fill "$t/mesa-pkg/control" "$(cat "$in/sources-mesa")" "$depends" > "$m/DEBIAN/control"
-echo /etc/guesthouse/mesa.env > "$m/DEBIAN/conffiles"
-# Mesa's copyright: ours, then which commit, then Mesa's licence page and every
-# licence text of its licenses/ folder, as that commit has them.
-copyright "$m" pvg-mesa
-(
-	printf '\nBuilt from: %s\n' "$(cat "$in/sources-mesa")"
-	printf '\nMesa'"'"'s docs/license.rst:\n\n'
-	cat "$in/mesa-licences/docs/license.rst"
-	find "$in/mesa-licences/licenses" -type f | sort | while read -r f; do
-		printf '\n\nMesa'"'"'s licenses/%s:\n\n' "${f#"$in"/mesa-licences/licenses/}"
-		cat "$f"
-	done
-) >> "$m/usr/share/doc/pvg-mesa/copyright"
+printf '/etc/guesthouse/mesa.env\n/etc/guesthouse/graphics.conf\n' > "$m/DEBIAN/conffiles"
+mesa_copyright "$m" pvg-mesa "$in/sources-mesa" "$in/mesa-licences"
+
+# kosm-mesa: Kosmodrom's Vulkan driver in /opt/kosm-mesa, its driver file
+# there alone (in none of the loader's folders), guesthouse-kosm, and cma.
+q=$work/kosm
+mkdir -p "$q/DEBIAN" "$q/usr/bin" "$q/usr/lib/kosm-mesa"
+cp -a "$in/kosm-stage/opt" "$q/"
+rm -rf "$q/opt/kosm-mesa/include" "$q/opt/kosm-mesa/lib/pkgconfig" "$q/opt/kosm-mesa/share/pkgconfig"
+cp "$t/kosm-pkg/guesthouse-kosm" "$q/usr/bin/"
+cp "$t/kosm-pkg/cma" "$q/usr/lib/kosm-mesa/"
+chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma"
+for s in postinst prerm; do cp "$t/kosm-pkg/$s" "$q/DEBIAN/$s"; chmod 755 "$q/DEBIAN/$s"; done
+depends=$(shlib_depends "$q/opt/kosm-mesa/lib")
+[ -n "$depends" ] || { echo "vm-debs: dpkg-shlibdeps found nothing for kosm-mesa"; exit 1; }
+fill "$t/kosm-pkg/control" "$(cat "$in/sources-kosm")" "$depends" > "$q/DEBIAN/control"
+mesa_copyright "$q" kosm-mesa "$in/sources-kosm" "$in/kosm-licences"
 
 # guesthouse-desktop.
 g=$work/desktop
 mkdir -p "$g/DEBIAN" "$g/usr/lib/systemd/system" "$g/usr/libexec/guesthouse" "$g/etc/guesthouse" "$g/etc/pam.d"
 cp "$t/desktop/guesthouse-desktop@.service" "$g/usr/lib/systemd/system/"
-for f in desktop-prepare weston-session first-start; do
+for f in desktop-prepare weston-session first-start clipboard fex-ordering; do
 	cp "$t/desktop/$f" "$g/usr/libexec/guesthouse/"
 	chmod 755 "$g/usr/libexec/guesthouse/$f"
 done
+# The clipboard shared with the Mac: its port is the person's to open, and its helper starts with
+# their desktop, whichever it is.
+mkdir -p "$g/usr/lib/udev/rules.d" "$g/usr/lib/systemd/user/graphical-session.target.wants"
+cp "$t/desktop/72-guesthouse-clipboard.rules" "$g/usr/lib/udev/rules.d/"
+cp "$t/desktop/guesthouse-clipboard.service" "$g/usr/lib/systemd/user/"
+ln -s ../guesthouse-clipboard.service "$g/usr/lib/systemd/user/graphical-session.target.wants/"
+# FEX's ordering as the Mac's processors run, set before anyone signs in, whichever desktop: on
+# at every boot without asking, as the clipboard's helper is.
+mkdir -p "$g/usr/lib/systemd/system/multi-user.target.wants"
+cp "$t/desktop/guesthouse-fex-ordering.service" "$g/usr/lib/systemd/system/"
+ln -s ../guesthouse-fex-ordering.service "$g/usr/lib/systemd/system/multi-user.target.wants/"
 cp "$t/desktop/weston.ini" "$g/etc/guesthouse/weston.ini"
 cp "$t/desktop/pam" "$g/etc/pam.d/guesthouse-desktop"
 fill "$t/desktop/control" "" > "$g/DEBIAN/control"
@@ -131,7 +182,8 @@ echo /etc/xdg/kscreenlockerrc > "$k/DEBIAN/conffiles"
 copyright "$k" guesthouse-plasma
 for s in postinst prerm; do cp "$t/plasma/$s" "$k/DEBIAN/$s"; chmod 755 "$k/DEBIAN/$s"; done
 
-for p in dkms:pvg-dkms_${version}_all mesa:pvg-mesa_${version}_arm64 desktop:guesthouse-desktop_${version}_all \
+for p in dkms:pvg-dkms_${version}_all mesa:pvg-mesa_${version}_arm64 kosm:kosm-mesa_${version}_arm64 \
+	desktop:guesthouse-desktop_${version}_all \
 	gnome:guesthouse-gnome_${version}_all plasma:guesthouse-plasma_${version}_all; do
 	dir=$work/${p%%:*}
 	sudo chown -R root:root "$dir"

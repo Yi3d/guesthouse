@@ -9,7 +9,19 @@
 # Our Mesa: KosmicKrisp with the pvg bridge, and Zink. The package is built
 # from this commit unless PVG_MESA_TREE names a tree of one's own.
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
-PVG_MESA_PIN=c6946fba51e76c31ae57dde07f66e97b8665fd16
+PVG_MESA_PIN=7a870fa71e34cc942b9c3f758e481e64efd02a37
+
+# Kosmodrom's Vulkan driver (kosm-mesa): KosmicKrisp with the bridge kosm, in
+# /opt/kosm-mesa, from the commit of ruxnlabs/mesa the Mac app's
+# libkosm_host.dylib is built from, so that the guest's half and the Mac's
+# half are one commit's. mac/build-kosm-host.sh pins it. Usage: pvg_kosm_pin ROOT
+pvg_kosm_pin() {
+	sed -n 's/^MESA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "$1/mac/build-kosm-host.sh"
+}
+
+# Fedora's GCC 16 takes a -Wnonnull in Mesa's src/air for an error; it stays a
+# warning. Given to vm-mesa.sh's meson, as words with no spaces in them.
+PVG_FEDORA_MESA_OPTIONS="-Dc_args=-Wno-error=nonnull -Dcpp_args=-Wno-error=nonnull"
 
 # Mesa wants wayland-protocols 1.50 and Ubuntu 26.04 has 1.47. The address
 # and the sum are those of Mesa's own subprojects/wayland-protocols.wrap.
@@ -18,16 +30,18 @@ PVG_PROTOCOLS_SHA256=4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4a
 
 # The packages in the folder, by their names in it, install.sh first: the
 # .deb files, or with pvg_rpm_release set (Fedora's, "1.fc45") the .rpm files.
-pvg_rpm_release=
+# A build sets it from the system it runs on; a job that only handles a built
+# package (the workflow's publish job) gives it as PVG_RPM_RELEASE.
+pvg_rpm_release=${PVG_RPM_RELEASE:-}
 pvg_package_files() {
 	if [ -n "$pvg_rpm_release" ]; then
 		r=$1-$pvg_rpm_release
-		echo install.sh "pvg-dkms-$r.noarch.rpm" "pvg-mesa-$r.aarch64.rpm" "guesthouse-desktop-$r.noarch.rpm" \
-			"guesthouse-gnome-$r.noarch.rpm" "guesthouse-plasma-$r.noarch.rpm"
+		echo install.sh "pvg-dkms-$r.noarch.rpm" "pvg-mesa-$r.aarch64.rpm" "kosm-mesa-$r.aarch64.rpm" \
+			"guesthouse-desktop-$r.noarch.rpm" "guesthouse-gnome-$r.noarch.rpm" "guesthouse-plasma-$r.noarch.rpm"
 		return
 	fi
-	echo install.sh "pvg-dkms_$1_all.deb" "pvg-mesa_$1_arm64.deb" "guesthouse-desktop_$1_all.deb" \
-		"guesthouse-gnome_$1_all.deb" "guesthouse-plasma_$1_all.deb"
+	echo install.sh "pvg-dkms_$1_all.deb" "pvg-mesa_$1_arm64.deb" "kosm-mesa_$1_arm64.deb" \
+		"guesthouse-desktop_$1_all.deb" "guesthouse-gnome_$1_all.deb" "guesthouse-plasma_$1_all.deb"
 }
 
 # The name a file is published under on files.ruxn.com, which the manifest gives.
@@ -46,27 +60,29 @@ pvg_sha256() {
 }
 
 # Where the package says its Mesa came from: the pinned repository, or the
-# tree PVG_MESA_TREE named. Usage: pvg_mesa_source TREE COMMIT
+# tree PVG_MESA_TREE (or for kosm-mesa PVG_KOSM_TREE, given as OWN) named.
+# Usage: pvg_mesa_source TREE COMMIT [OWN]
 pvg_mesa_source() {
-	if [ -n "${PVG_MESA_TREE:-}" ]; then
+	if [ -n "${3-${PVG_MESA_TREE:-}}" ]; then
 		echo "Mesa, a tree of its builder's, at $(git -C "$1" rev-parse "$2")"
 	else
 		echo "Mesa from $PVG_MESA_REPO at $(git -C "$1" rev-parse "$2")"
 	fi
 }
 
-# Usage: pvg_fetch_mesa DIR. The pinned commit, alone, into DIR, checked by
-# its hash. A DIR that holds it already is left as it is.
+# Usage: pvg_fetch_mesa DIR [COMMIT]. The pinned commit (or COMMIT), alone,
+# into DIR, checked by its hash. A DIR that holds it already is left as it is.
 pvg_fetch_mesa() {
-	if [ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$PVG_MESA_PIN" ]; then
+	f_pin=${2:-$PVG_MESA_PIN}
+	if [ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$f_pin" ]; then
 		return
 	fi
 	rm -rf "$1"
 	git init -q "$1"
-	git -C "$1" fetch -q --depth 1 "$PVG_MESA_REPO" "$PVG_MESA_PIN"
+	git -C "$1" fetch -q --depth 1 "$PVG_MESA_REPO" "$f_pin"
 	git -C "$1" checkout -q --detach FETCH_HEAD
-	[ "$(git -C "$1" rev-parse HEAD)" = "$PVG_MESA_PIN" ] || {
-		echo "the Mesa fetched from $PVG_MESA_REPO is not $PVG_MESA_PIN" >&2
+	[ "$(git -C "$1" rev-parse HEAD)" = "$f_pin" ] || {
+		echo "the Mesa fetched from $PVG_MESA_REPO is not $f_pin" >&2
 		return 1
 	}
 }
@@ -100,6 +116,18 @@ pvg_stage_inputs() {
 	echo "$7" > "$s_in/version"
 	echo "$8" > "$s_in/sources-driver"
 	echo "$9" > "$s_in/sources-mesa"
+}
+
+# Usage: pvg_stage_kosm IN HERE KOSM_STAGE KOSM_TREE KOSM_COMMIT KOSM_SOURCE
+# Adds to IN what kosm-mesa is made from: the install of Kosmodrom's Vulkan
+# driver (kosm-stage/opt/kosm-mesa), its package files (tools/kosm-pkg), its
+# Mesa's licences (kosm-licences/) and where it came from (sources-kosm).
+pvg_stage_kosm() {
+	mkdir -p "$1/kosm-stage" "$1/kosm-licences"
+	cp -R "$3/opt" "$1/kosm-stage/"
+	cp -R "$2/kosm-pkg" "$1/tools/"
+	git -C "$4" archive "$5" docs/license.rst licenses | tar -x -C "$1/kosm-licences"
+	echo "$6" > "$1/sources-kosm"
 }
 
 # Usage: pvg_write_manifest OUT VERSION. The manifest beside the files in OUT,

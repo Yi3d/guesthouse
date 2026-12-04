@@ -56,7 +56,7 @@ typedef bool (*pvgx_inline)(void *context, const void *bytes, uint64_t length, u
 			    uint64_t *offset);
 typedef void (*pvgx_note)(void *context, const char *what);
 
-#define PVGX_MOST_RESOURCES 256   /* the driver takes 256 a submit */
+#define PVGX_MOST_RESOURCES 4096   /* fits inside the driver's MAX_RESOURCES */
 #define PVGX_RESOURCE_WRITTEN PVG_WIRE_RESOURCE_WRITTEN
 
 /* The resources one command buffer's encoders reach, for command 67's list. */
@@ -93,7 +93,7 @@ struct pvgx_encoder {
 	 * command back to the default must then be sent, not dropped (run
 	 * rn58: a cull mode, scissor or viewport left from an earlier draw
 	 * clipped later ones). */
-	bool culling, viewport_set, scissor_set, stencil_reference_set;
+	bool culling, viewport_set, scissor_set, stencil_reference_set, fill_lines, depth_clamp, depth_bias_set;
 
 	unsigned commands;  /* commands written since the segment began */
 	bool failed;
@@ -106,6 +106,7 @@ void pvgx_encoder_init(struct pvgx_encoder *encoder, struct pvg_wire *wire, pvgx
 /* Render command 26 with the pass, as pvg_wire_begin_render writes it. */
 void pvgx_begin_render(struct pvgx_encoder *encoder, const struct WMTRenderPassInfo *info);
 void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *head);
+void pvgx_blit_command(struct pvgx_encoder *encoder, const struct wmtcmd_base *cmd);
 void pvgx_blit_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *head);
 void pvgx_compute_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *head);
 

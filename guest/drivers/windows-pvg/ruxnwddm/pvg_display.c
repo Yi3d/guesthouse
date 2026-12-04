@@ -57,9 +57,13 @@
 #define STATE_MODE_COUNT	(0x208 / 4)	// 16 bits
 #define STATE_MODES		(0x210 / 4)
 #define STATE_MODE_WORDS	4
+#define STATE_CURSOR_POS	(0xe00 / 4)
+#define STATE_CURSOR_SHOW	(0xe04 / 4)
 #define STATE_LIST_STATE	(0xfc0 / 4)
 #define MODE_COUNT_MASK		0xffff
 #define MAX_MODES		16
+#define POOL_TAG_DISPLAY	'dxur'
+#define CURSOR_GLYPH_WORDS	11
 
 // What the device says of the mode list in the page: not yet acknowledged.
 #define LIST_WAITING		1
@@ -83,7 +87,21 @@ static const ULONG bank_regs[BANK_REGS] = {
 
 void pvg_display_init(RUXNWDDM_PVG *pvg)
 {
-	ruxnwddm_lock_init(&pvg->display->lock);
+	struct pvg_display *display = pvg->display;
+
+	ruxnwddm_lock_init(&display->lock);
+	KeInitializeSpinLock(&display->cursor_lock);
+	display->cursor_staging = ExAllocatePool2(POOL_FLAG_NON_PAGED, GLYPH_BYTES, POOL_TAG_DISPLAY);
+}
+
+void pvg_display_free(RUXNWDDM_PVG *pvg)
+{
+	struct pvg_display *display = pvg->display;
+
+	if (display && display->cursor_staging) {
+		ExFreePoolWithTag(display->cursor_staging, POOL_TAG_DISPLAY);
+		display->cursor_staging = NULL;
+	}
 }
 
 static volatile ULONG *state_words(struct pvg_display *display)
@@ -170,6 +188,7 @@ static ULONG read_modes(RUXNWDDM_PVG *pvg)
 {
 	struct pvg_display *display = pvg->display;
 	volatile ULONG *state = state_words(display);
+	RUXNWDDM_MODE parsed[RUXNWDDM_MAX_MODES];
 	ULONG payload[2] = { DISPLAY_PORT, 0 };
 	ULONG count, i, taken = 0;
 
@@ -178,13 +197,34 @@ static ULONG read_modes(RUXNWDDM_PVG *pvg)
 		return 0;
 	display->sequence = state[STATE_SEQUENCE];
 	count = state[STATE_MODE_COUNT] & MODE_COUNT_MASK;
-	for (i = 0; i < count && taken < MAX_MODES; i++) {
+	for (i = 0; i < count && taken < RUXNWDDM_MAX_MODES; i++) {
 		ULONG size = state[STATE_MODES + i * STATE_MODE_WORDS];
+		ULONG raw_hz = state[STATE_MODES + i * STATE_MODE_WORDS + 1];
+		ULONG w = size & MODE_SIDE_MASK;
+		ULONG h = size >> 16;
+		ULONG hz = ruxnwddm_clamp_refresh((raw_hz + 0x8000U) >> 16);
+		ULONG j;
+		BOOLEAN dup = FALSE;
 
-		if (!(size & MODE_SIDE_MASK) || !(size >> 16))
+		if (!w || !h)
+			continue;
+		if ((ULONG64)RUXNWDDM_SURFACE_WIDTH(w) * RUXNWDDM_BYTES_PER_PIXEL * h >
+		    RUXNPVG_SURFACE_MAX_BYTES)
+			continue;
+		for (j = 0; j < taken; j++) {
+			if (parsed[j].width == w && parsed[j].height == h &&
+			    parsed[j].refresh_hz == hz) {
+				dup = TRUE;
+				break;
+			}
+		}
+		if (dup)
 			continue;
 		if (!taken)
 			display->first_mode = size;
+		parsed[taken].width = w;
+		parsed[taken].height = h;
+		parsed[taken].refresh_hz = hz;
 		taken++;
 	}
 	InterlockedIncrement64(&pvg->screen.mode_lists);
@@ -195,6 +235,10 @@ static ULONG read_modes(RUXNWDDM_PVG *pvg)
 	// Linux goes on if this fails; the failure is counted and spoils.
 	if (NT_SUCCESS(display_send(pvg, RUXNPVG_CMD_DISPLAY_ACK, payload, 2)))
 		InterlockedIncrement64(&pvg->screen.acknowledgements);
+	if (taken > 0) {
+		ruxnwddm_modes_update(pvg->adapter, parsed, taken);
+		ruxnwddm_record_ulong(L"FirstModeRefresh", parsed[0].refresh_hz);
+	}
 	return taken;
 }
 
@@ -210,8 +254,12 @@ static void take_events(RUXNWDDM_PVG *pvg)
 
 	if (events)
 		InterlockedIncrement64(&pvg->screen.events_taken);
-	if (events & EVENT_SWAP_DONE)
+	if (events & EVENT_SWAP_DONE) {
 		InterlockedIncrement64(&pvg->screen.swap_done);
+		if (pvg->adapter)
+			InterlockedExchange64(&pvg->adapter->flip.last_swap_done_it,
+					      (LONG64)KeQueryInterruptTime());
+	}
 	if ((events & EVENT_MODES) || state[STATE_LIST_STATE] == LIST_WAITING)
 		InterlockedExchange(&display->modes_waiting, 1);
 }
@@ -235,8 +283,12 @@ void pvg_display_dpc(RUXNWDDM_PVG *pvg)
 
 	if (!InterlockedExchange(&display->events_pending, 0))
 		return;
-	if (InterlockedCompareExchange(&display->live, 0, 0))
+	if (InterlockedCompareExchange(&display->live, 0, 0)) {
 		take_events(pvg);
+		if (InterlockedCompareExchange(&display->modes_waiting, 0, 0) &&
+		    pvg->adapter->flip.running)
+			KeSetEvent(&pvg->adapter->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+	}
 }
 
 static void free_display_pages(struct pvg_display *display, BOOLEAN state_page)
@@ -510,6 +562,18 @@ static void let_go(RUXNWDDM_PVG *pvg)
 		display->shown_id = 0;
 		pvg_surface_reap(pvg);
 	}
+	{
+		KIRQL irql;
+
+		KeAcquireSpinLock(&display->cursor_lock, &irql);
+		if (display->cursor_w && display->cursor_h)
+			display->cursor_glyph_dirty = TRUE;
+		if (display->cursor_visible) {
+			display->cursor_show_dirty = TRUE;
+			display->cursor_pos_dirty = TRUE;
+		}
+		KeReleaseSpinLock(&display->cursor_lock, irql);
+	}
 	bank_restore(pvg);
 	display->owner = NULL;
 	display->mode = SCREEN_FREE;
@@ -529,6 +593,22 @@ NTSTATUS pvg_display_release(RUXNWDDM_CLIENT *client)
 		let_go(client->pvg);
 	ruxnwddm_unlock(&display->lock);
 	return status;
+}
+
+void pvg_display_poll_modes(RUXNWDDM_CLIENT *client)
+{
+	RUXNWDDM_PVG *pvg = client->pvg;
+	struct pvg_display *display = pvg->display;
+
+	ruxnwddm_lock(&client->lock);
+	ruxnwddm_lock(&display->lock);
+	if (display->owner == client && display->mode == SCREEN_DISPLAY && !display->spoiled) {
+		take_events(pvg);
+		if (InterlockedCompareExchange(&display->modes_waiting, 0, 0))
+			read_modes(pvg);
+	}
+	ruxnwddm_unlock(&display->lock);
+	ruxnwddm_unlock(&client->lock);
 }
 
 // The handle's end, in the closing process: the screen goes back if this
@@ -614,5 +694,231 @@ void pvg_display_info(RUXNWDDM_PVG *pvg, struct ruxnpvg_display_info *info)
 	info->bank.bytes = display->bank[BANK_BYTES];
 	info->bank.depth = display->bank[BANK_DEPTH];
 	info->bank.mode = display->bank[BANK_MODE];
+	ruxnwddm_unlock(&display->lock);
+}
+
+static ULONG convert_cursor_pixels(const DXGKARG_SETPOINTERSHAPE *args, ULONG *dst)
+{
+	const UCHAR *src = args->pPixels;
+	ULONG w = args->Width, h = args->Height, pitch = args->Pitch;
+	ULONG y, x, checksum = 0;
+
+	if (args->Flags.Monochrome) {
+		const UCHAR *and_plane = src;
+		const UCHAR *xor_plane = src + (SIZE_T)h * pitch;
+
+		for (y = 0; y < h; y++) {
+			const UCHAR *ar = and_plane + (SIZE_T)y * pitch;
+			const UCHAR *xr = xor_plane + (SIZE_T)y * pitch;
+
+			for (x = 0; x < w; x++) {
+				UCHAR mask = (UCHAR)(0x80u >> (x & 7u));
+				BOOLEAN a_bit = (ar[x >> 3] & mask) != 0;
+				BOOLEAN x_bit = (xr[x >> 3] & mask) != 0;
+				ULONG px;
+
+				if (!a_bit)
+					px = x_bit ? 0xffffffffu : 0xff000000u;
+				else
+					px = x_bit ? 0xff000000u : 0x00000000u;
+				dst[y * w + x] = px;
+				checksum += px;
+			}
+		}
+		return checksum;
+	}
+
+	for (y = 0; y < h; y++) {
+		const ULONG *row = (const ULONG *)(src + (SIZE_T)y * pitch);
+
+		for (x = 0; x < w; x++) {
+			ULONG px = row[x], out;
+
+			if (args->Flags.MaskedColor) {
+				ULONG alpha = px >> 24;
+				ULONG rgb = px & 0x00ffffffu;
+
+				out = (alpha == 0x00u || rgb != 0u) ? (0xff000000u | rgb) : 0u;
+			} else {
+				ULONG a = px >> 24;
+				ULONG r = (((px >> 16) & 0xffu) * a + 127u) / 255u;
+				ULONG g = (((px >> 8) & 0xffu) * a + 127u) / 255u;
+				ULONG b = ((px & 0xffu) * a + 127u) / 255u;
+
+				out = (a << 24) | (r << 16) | (g << 8) | b;
+			}
+			dst[y * w + x] = out;
+			checksum += out;
+		}
+	}
+	return checksum;
+}
+
+static ULONG pack_cursor_pos(INT x, INT y)
+{
+	return ((ULONG)(USHORT)(SHORT)y << 16) | (ULONG)(USHORT)(SHORT)x;
+}
+
+NTSTATUS pvg_display_set_pointer_shape(RUXNWDDM_PVG *pvg, const DXGKARG_SETPOINTERSHAPE *args)
+{
+	struct pvg_display *display = pvg->display;
+	ULONG w, h, row_min, bytes, checksum;
+	ULONG *scratch;
+	KIRQL irql;
+
+	if (args->VidPnSourceId != RUXNWDDM_SOURCE_ID || !args->pPixels ||
+	    !args->Width || !args->Height ||
+	    args->Width > CURSOR_MAX_SIDE || args->Height > CURSOR_MAX_SIDE ||
+	    args->XHot >= args->Width || args->YHot >= args->Height)
+		return STATUS_INVALID_PARAMETER;
+	if (!args->Flags.Color && !args->Flags.Monochrome && !args->Flags.MaskedColor)
+		return STATUS_NOT_SUPPORTED;
+
+	w = args->Width;
+	h = args->Height;
+	row_min = args->Flags.Monochrome ? ((w + 7u) / 8u) : (w * 4u);
+	if (args->Pitch < row_min)
+		return STATUS_INVALID_PARAMETER;
+
+	bytes = w * h * 4u;
+	scratch = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, POOL_TAG_DISPLAY);
+	if (!scratch)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	checksum = convert_cursor_pixels(args, scratch);
+
+	KeAcquireSpinLock(&display->cursor_lock, &irql);
+	if (display->cursor_staging)
+		RtlCopyMemory(display->cursor_staging, scratch, bytes);
+	display->cursor_w = w;
+	display->cursor_h = h;
+	display->cursor_hot_x = args->XHot;
+	display->cursor_hot_y = args->YHot;
+	display->cursor_checksum = checksum;
+	display->cursor_glyph_dirty = display->cursor_staging != NULL;
+	KeReleaseSpinLock(&display->cursor_lock, irql);
+
+	ExFreePoolWithTag(scratch, POOL_TAG_DISPLAY);
+	if (pvg->adapter && pvg->adapter->flip.running)
+		KeSetEvent(&pvg->adapter->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS pvg_display_set_pointer_position(RUXNWDDM_PVG *pvg, const DXGKARG_SETPOINTERPOSITION *args)
+{
+	struct pvg_display *display = pvg->display;
+	BOOLEAN visible, show_changed, wake = FALSE;
+	INT x, y;
+	KIRQL irql;
+
+	if (args->VidPnSourceId != RUXNWDDM_SOURCE_ID)
+		return STATUS_INVALID_PARAMETER;
+	visible = args->Flags.Visible != 0;
+
+	KeAcquireSpinLock(&display->cursor_lock, &irql);
+	show_changed = display->cursor_visible != visible;
+	display->cursor_visible = visible;
+	if (visible) {
+		display->cursor_x = args->X;
+		display->cursor_y = args->Y;
+	}
+	if (show_changed)
+		display->cursor_show_dirty = TRUE;
+	display->cursor_pos_dirty = TRUE;
+	x = display->cursor_x;
+	y = display->cursor_y;
+	KeReleaseSpinLock(&display->cursor_lock, irql);
+
+	if (InterlockedCompareExchange(&display->live, 0, 0) != 0) {
+		ruxnwddm_lock(&display->lock);
+		if (display->live && display->mode == SCREEN_DISPLAY && !display->spoiled &&
+		    display->state_page.va) {
+			volatile ULONG *state = state_words(display);
+
+			state[STATE_CURSOR_POS] = pack_cursor_pos(x, y);
+			state[STATE_CURSOR_SHOW] = visible ? 1u : 0u;
+			KeMemoryBarrier();
+			ruxnwddm_write(pvg->adapter, REG_CURSOR_LOOK, 0);
+			KeAcquireSpinLock(&display->cursor_lock, &irql);
+			if (display->cursor_x == x && display->cursor_y == y &&
+			    display->cursor_visible == visible)
+				display->cursor_pos_dirty = FALSE;
+			wake = display->cursor_show_dirty || display->cursor_glyph_dirty;
+			KeReleaseSpinLock(&display->cursor_lock, irql);
+		}
+		ruxnwddm_unlock(&display->lock);
+	} else {
+		wake = show_changed;
+	}
+	if (wake && pvg->adapter && pvg->adapter->flip.running)
+		KeSetEvent(&pvg->adapter->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+	return STATUS_SUCCESS;
+}
+
+void pvg_display_flush_cursor(RUXNWDDM_PVG *pvg)
+{
+	struct pvg_display *display = pvg ? pvg->display : NULL;
+	BOOLEAN glyph_dirty, show_dirty, pos_dirty, visible;
+	ULONG w, h, hx, hy, checksum, bytes;
+	INT x, y;
+	KIRQL irql;
+
+	if (!display || InterlockedCompareExchange(&display->live, 0, 0) == 0)
+		return;
+
+	ruxnwddm_lock(&display->lock);
+	if (!display->live || display->mode != SCREEN_DISPLAY || display->spoiled ||
+	    !display->state_page.va) {
+		ruxnwddm_unlock(&display->lock);
+		return;
+	}
+
+	KeAcquireSpinLock(&display->cursor_lock, &irql);
+	glyph_dirty = display->cursor_glyph_dirty && display->cursor_staging &&
+		      display->cursor_w && display->cursor_h;
+	show_dirty = display->cursor_show_dirty;
+	pos_dirty = display->cursor_pos_dirty;
+	w = display->cursor_w;
+	h = display->cursor_h;
+	hx = display->cursor_hot_x;
+	hy = display->cursor_hot_y;
+	checksum = display->cursor_checksum;
+	visible = display->cursor_visible;
+	x = display->cursor_x;
+	y = display->cursor_y;
+	if (glyph_dirty && display->glyph.va) {
+		bytes = w * h * 4u;
+		RtlCopyMemory(display->glyph.va, display->cursor_staging, bytes);
+		display->cursor_glyph_dirty = FALSE;
+	} else {
+		glyph_dirty = FALSE;
+		bytes = 0;
+	}
+	display->cursor_show_dirty = FALSE;
+	display->cursor_pos_dirty = FALSE;
+	KeReleaseSpinLock(&display->cursor_lock, irql);
+
+	if (glyph_dirty) {
+		ULONG payload[CURSOR_GLYPH_WORDS] = {
+			DISPLAY_PORT, KERNEL_TASK, 0, 0,
+			bytes, 0, w * 4u, 0,
+			w | (h << 16), hx | (hy << 16), checksum,
+		};
+
+		KeMemoryBarrier();
+		(void)display_send(pvg, RUXNPVG_CMD_CURSOR_GLYPH, payload, CURSOR_GLYPH_WORDS);
+	}
+	if (show_dirty && !display->spoiled) {
+		ULONG payload[2] = { DISPLAY_PORT, visible ? 1u : 0u };
+
+		(void)display_send(pvg, RUXNPVG_CMD_CURSOR_SHOW, payload, 2);
+	}
+	if (pos_dirty && !display->spoiled) {
+		volatile ULONG *state = state_words(display);
+
+		state[STATE_CURSOR_POS] = pack_cursor_pos(x, y);
+		state[STATE_CURSOR_SHOW] = visible ? 1u : 0u;
+		KeMemoryBarrier();
+		ruxnwddm_write(pvg->adapter, REG_CURSOR_LOOK, 0);
+	}
 	ruxnwddm_unlock(&display->lock);
 }

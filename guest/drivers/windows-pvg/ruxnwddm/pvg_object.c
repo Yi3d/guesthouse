@@ -10,7 +10,7 @@
 
 #include "pvg_task.h"
 
-static NTSTATUS get_param(struct ruxnpvg_get_param *args)
+static NTSTATUS get_param(RUXNWDDM_CLIENT *client, struct ruxnpvg_get_param *args)
 {
 	if (args->pad)
 		return E_INVAL;
@@ -35,6 +35,28 @@ static NTSTATUS get_param(struct ruxnpvg_get_param *args)
 		break;
 	case RUXNPVG_PARAM_MAX_DESCRIPTION:
 		args->value = MAX_DESCRIPTION;
+		break;
+	case RUXNPVG_PARAM_OWN_RING: {
+		struct pvg_task *task = NULL;
+
+		(void)client_task(client, &task);
+		args->value = (task && task->child && task->child->defined) ? 1 : 0;
+		break;
+	}
+	case RUXNPVG_PARAM_MAX_QUEUED:
+		args->value = 64;
+		break;
+	case RUXNPVG_PARAM_FEATURES:
+		args->value = 0;
+		break;
+	case RUXNPVG_PARAM_MAX_SYNCS:
+		args->value = 0;
+		break;
+	case RUXNPVG_PARAM_MAX_BO_BYTES:
+		args->value = RUXNPVG_BO_MAX_BYTES;
+		break;
+	case RUXNPVG_PARAM_PITCH_ALIGN:
+		args->value = 16;
 		break;
 	default:
 		return E_INVAL;
@@ -74,13 +96,16 @@ static NTSTATUS surface_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create
 	NTSTATUS status;
 
 	ULONG handle;
+	BOOLEAN hdr = (args->flags & RUXNPVG_BO_RGBA16F) != 0;
 
 	if (client->dead || !pvg->mapper_regs)
 		return E_NODEV;
 	handle = free_surface_handle(client);
 	if (!handle)
 		return E_NOSPC;
-	status = pvg_surface_create(client, args->width, args->height, &surface);
+	status = pvg_surface_create(client, args->width, args->height,
+				    hdr ? PVG_FORMAT_RGHA : PVG_FORMAT_BGRA,
+				    hdr ? 8u : 4u, &surface);
 	if (!NT_SUCCESS(status))
 		return status;
 	if (!(args->flags & RUXNPVG_BO_NO_CPU)) {
@@ -110,11 +135,11 @@ static NTSTATUS bo_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create *arg
 	ULONG slot;
 	NTSTATUS status;
 
-	if (args->pad || (args->flags & ~(RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU)))
+	if (args->pad || (args->flags & ~(RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F)))
 		return E_INVAL;
 	if (args->flags & RUXNPVG_BO_SURFACE)
 		return surface_create(client, args);
-	if (args->flags & RUXNPVG_BO_NO_CPU)
+	if (args->flags & (RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F))
 		return E_INVAL;
 	if (args->width || args->height || !args->size || args->size > RUXNPVG_BO_MAX_BYTES)
 		return E_INVAL;
@@ -127,17 +152,26 @@ static NTSTATUS bo_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create *arg
 	// A handle a destroyed buffer object left, else a new one.
 	for (slot = 0; slot < client->bo_count && client->bos[slot]; slot++)
 		;
-	if (slot == RUXNPVG_MAX_BOS)
+	if (slot == RUXNPVG_MAX_BOS) {
+		ruxnwddm_klog_event("bo_create_fail", 1, bytes, slot, E_NOSPC);
 		return E_NOSPC;
+	}
 
 	status = pvg_bo_alloc(client->pvg, bytes, &bo);
-	if (!NT_SUCCESS(status))
+	if (!NT_SUCCESS(status)) {
+		ruxnwddm_klog_event("bo_create_fail", 2, bytes, slot, status);
 		return status;
+	}
 	// Mapped first, so that a failure leaves no entry in the task; a
 	// failed place clears what it entered.
 	status = pvg_bo_map(bo);
-	if (NT_SUCCESS(status))
+	if (!NT_SUCCESS(status))
+		ruxnwddm_klog_event("bo_create_fail", 3, bytes, slot, status);
+	if (NT_SUCCESS(status)) {
 		status = task_place(task, bo);
+		if (!NT_SUCCESS(status))
+			ruxnwddm_klog_event("bo_create_fail", 4, bytes, task->next_page, status);
+	}
 	if (!NT_SUCCESS(status)) {
 		pvg_bo_release(client, bo, FALSE);
 		return status;
@@ -257,7 +291,7 @@ static NTSTATUS object_create(RUXNWDDM_CLIENT *client, const struct ruxnpvg_obje
 		if (!surface)
 			return E_NOENT;
 		// Its rows are the surface's: as many bytes, over all of them.
-		if (!pvg_surface_texture_fits(tail, surface->width) ||
+		if (!pvg_surface_texture_fits(tail, surface->width, surface->pixel_bytes) ||
 		    get_le32(tail + OP_SURFACE_HEIGHT) != surface->height)
 			return E_INVAL;
 		status = pvg_surface_map(client->pvg, surface);
@@ -297,6 +331,7 @@ static NTSTATUS object_create(RUXNWDDM_CLIENT *client, const struct ruxnpvg_obje
 
 	object->kind = (UCHAR)args->kind;
 	object->delete_op = delete_op;
+	object->last_used_stamp = 0;
 	object->bytes = args->kind == RUXNPVG_OBJECT_BUFFER ? args->size : 0;
 	pvg_view_note_texture(object, tail, args->data_size);
 	object->slot = slot;
@@ -330,6 +365,41 @@ static NTSTATUS object_create(RUXNWDDM_CLIENT *client, const struct ruxnpvg_obje
 // undoes the mapping. Refused while an object of the task names it. If the
 // device did not say it dropped the place, the buffer object stays in its
 // handle, untouched, until the client's end.
+static void drain_child_if_busy(RUXNWDDM_CLIENT *client)
+{
+	struct pvg_task *task = client->task;
+	RUXNWDDM_CHILD_RING *child;
+	LONG64 completed, last;
+	LONG gen;
+
+	if (!task || !task->child || !task->child->defined)
+		return;
+	child = task->child;
+	completed = InterlockedCompareExchange64(&child->completed_stamp, 0, 0);
+	last = InterlockedCompareExchange64(&child->last_stamp, 0, 0);
+	if (completed < last) {
+		gen = child->generation;
+		ruxnwddm_child_wait(client->pvg->adapter, child, gen, (ULONG64)last, TASK_TIMEOUT_MS);
+	}
+}
+
+static void wait_for_stamp_if_needed(RUXNWDDM_CLIENT *client, ULONG64 stamp)
+{
+	struct pvg_task *task = client->task;
+	RUXNWDDM_CHILD_RING *child;
+	LONG64 completed;
+	LONG gen;
+
+	if (!stamp || !task || !task->child || !task->child->defined)
+		return;
+	child = task->child;
+	completed = InterlockedCompareExchange64(&child->completed_stamp, 0, 0);
+	if (completed < 0 || (ULONG64)completed < stamp) {
+		gen = child->generation;
+		ruxnwddm_child_wait(client->pvg->adapter, child, gen, stamp, TASK_TIMEOUT_MS);
+	}
+}
+
 static NTSTATUS bo_destroy(RUXNWDDM_CLIENT *client, const struct ruxnpvg_bo_destroy *args)
 {
 	struct pvg_task *task = client->task;
@@ -342,6 +412,7 @@ static NTSTATUS bo_destroy(RUXNWDDM_CLIENT *client, const struct ruxnpvg_bo_dest
 		return E_NOENT;
 	if (bo->objects)
 		return E_BUSY;
+	wait_for_stamp_if_needed(client, bo->last_used_stamp);
 	unplaced = task_unplace(client->pvg, task, bo);
 	if (!unplaced) {
 		InterlockedIncrement64(&client->pvg->tasks.bos_not_unplaced);
@@ -369,6 +440,10 @@ static NTSTATUS object_destroy(RUXNWDDM_CLIENT *client, const struct ruxnpvg_obj
 	object = task_object(task, args->id);
 	if (!object)
 		return E_NOENT;
+	if (kind_is_resource(object->kind))
+		wait_for_stamp_if_needed(client, object->last_used_stamp);
+	else
+		drain_child_if_busy(client);
 	// A texture over a surface goes by command 37 as any texture (scene
 	// surface-delete); its surface is let go of by object_release. A view
 	// goes by command 40 (delete_op).
@@ -431,7 +506,7 @@ NTSTATUS pvg_task_dispatch(RUXNWDDM_CLIENT *client, ULONG code, UCHAR *in, SIZE_
 
 		if (in_length != sizeof(*args) || out_length < sizeof(*args))
 			return E_INVAL;
-		status = get_param(args);
+		status = get_param(client, args);
 		if (NT_SUCCESS(status)) {
 			RtlCopyMemory(out, args, sizeof(*args));
 			*returned = sizeof(*args);
@@ -501,6 +576,37 @@ NTSTATUS pvg_task_dispatch(RUXNWDDM_CLIENT *client, ULONG code, UCHAR *in, SIZE_
 				 args->buffer_count * sizeof(struct ruxnpvg_command_buffer))
 			return E_INVAL;
 		return pvg_task_submit(client, args, (PVOID)(in + resources_at), (PVOID)(in + buffers_at));
+	}
+	case RUXNPVG_IOCTL_QUEUE: {
+		struct ruxnpvg_queue *args = (PVOID)in;
+		struct ruxnpvg_queue_out qout;
+		size_t resources_at = sizeof(*args), buffers_at;
+		NTSTATUS status;
+
+		if (in_length < sizeof(*args) || out_length < sizeof(qout))
+			return E_INVAL;
+		if (args->flags || args->pad || !args->buffer_count ||
+		    args->buffer_count > MAX_BUFFERS || args->resource_count > MAX_RESOURCES)
+			return E_INVAL;
+		buffers_at = resources_at + args->resource_count * sizeof(struct ruxnpvg_resource);
+		if (in_length != buffers_at +
+				 args->buffer_count * sizeof(struct ruxnpvg_command_buffer))
+			return E_INVAL;
+		RtlZeroMemory(&qout, sizeof(qout));
+		status = pvg_task_queue(client, args, (PVOID)(in + resources_at),
+					(PVOID)(in + buffers_at), &qout);
+		if (NT_SUCCESS(status)) {
+			RtlCopyMemory(out, &qout, sizeof(qout));
+			*returned = sizeof(qout);
+		}
+		return status;
+	}
+	case RUXNPVG_IOCTL_WAIT: {
+		struct ruxnpvg_wait *args = (PVOID)in;
+
+		if (in_length != sizeof(*args))
+			return E_INVAL;
+		return pvg_task_wait(client, args);
 	}
 	case RUXNPVG_IOCTL_SYNC: {
 		struct ruxnpvg_sync *args = (PVOID)in;

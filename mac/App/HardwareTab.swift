@@ -33,13 +33,24 @@ struct HardwareTab: View {
     @State private var memoryGB = 0
     @State private var problems: [String] = []
     @State private var usage: DiskUsage?
+    @State private var growingDisk = false
     @AppStorage private var follows: Bool
     @AppStorage private var sharp: Bool
+    @AppStorage private var opensFullscreen: Bool
+    @AppStorage private var hideBar: Bool
+    @AppStorage private var fixedResolution: String
+    @AppStorage private var fixedRefreshHz: Int
+    @State private var usingCustomHz = false
+    @State private var customHzText = ""
 
     init(machine: Machine) {
         self.machine = machine
         _follows = AppStorage(wrappedValue: true, ScreenPrefs.followsKey(machine.id))
         _sharp = AppStorage(wrappedValue: true, ScreenPrefs.sharpKey(machine.id))
+        _opensFullscreen = AppStorage(wrappedValue: false, ScreenPrefs.opensFullscreenKey(machine.id))
+        _hideBar = AppStorage(wrappedValue: false, ScreenPrefs.hideBarKey(machine.id))
+        _fixedResolution = AppStorage(wrappedValue: WantedScreen.defaultResolution, ScreenPrefs.fixedResolutionKey(machine.id))
+        _fixedRefreshHz = AppStorage(wrappedValue: WantedScreen.defaultRefreshHz, ScreenPrefs.fixedRefreshHzKey(machine.id))
     }
 
     private var running: Bool { library.status(of: machine).isAlive }
@@ -65,6 +76,8 @@ struct HardwareTab: View {
             Form {
                 sizeSection
                 screenSection
+                if machine.clipboard != nil { clipboardSection }
+                if machine.startable { soundSection }
                 graphicsSection
             }
             .formStyle(.grouped)
@@ -74,7 +87,7 @@ struct HardwareTab: View {
             }
             HStack {
                 Text(running
-                    ? "Shut the machine down to change its processors or memory."
+                    ? "Shut the machine down to change its processors, memory or disk."
                     : "Processors and memory change at its next start.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -89,9 +102,22 @@ struct HardwareTab: View {
         .onAppear(perform: load)
         .onChange(of: machine) { load() }
         .task(id: machine.disk) { usage = DiskUsage.read(path: machine.disk) }
+        .sheet(isPresented: $growingDisk) {
+            if let usage {
+                GrowDiskSheet(machine: machine, currentBytes: usage.size) {
+                    self.usage = DiskUsage.read(path: machine.disk)
+                    library.reload()
+                }
+            }
+        }
     }
 
     // MARK: Groups
+
+    private var currentDiskGB: Int {
+        guard let size = usage?.size else { return 0 }
+        return Int((size + 1_073_741_823) / 1_073_741_824)
+    }
 
     private var sizeSection: some View {
         Section("Size") {
@@ -116,15 +142,22 @@ struct HardwareTab: View {
             }
             .disabled(running)
             LabeledContent("Disk") {
-                Text(MachineFormat.disk(size: usage?.size, onDisk: usage?.onDisk)).foregroundStyle(.secondary)
+                HStack {
+                    Text(MachineFormat.disk(size: usage?.size, onDisk: usage?.onDisk)).foregroundStyle(.secondary)
+                    Button("Grow…") { growingDisk = true }
+                        .disabled(running || usage == nil || currentDiskGB >= 4096)
+                }
             }
         }
     }
 
-    /// A Linux machine on the protected path takes its window's size; Windows cannot be told yet.
+    /// Linux and Windows machines on guarded graphics take their window's size; other machines do not yet.
     private var followsNote: String {
         if machine.kind == "linux" && machine.graphics == "guarded" {
             return String(localized: "The machine's screen is always the size of its window. Sharp or Standard counts from the next start.")
+        }
+        if machine.kind == "windows" && machine.graphics == "guarded" {
+            return String(localized: "The machine's screen is always the size of its window.")
         }
         return String(localized: "The machine's screen is always the size of its window. Not working yet: the guest cannot be told the size, so it keeps its own.")
     }
@@ -143,11 +176,91 @@ struct HardwareTab: View {
                     Text("Standard").tag(false)
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize()
-                .disabled(!follows)
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("On a Retina display")
                     Text("Sharp draws every pixel. Standard is lighter on the GPU.").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            if !follows {
+                Picker("Resolution", selection: $fixedResolution) {
+                    ForEach(WantedScreen.presetResolutions, id: \.self) { Text($0).tag($0) }
+                }
+                LabeledContent("Refresh rate") {
+                    HStack {
+                        Picker("Refresh rate", selection: Binding(
+                            get: { usingCustomHz || !WantedScreen.presetRefreshRates.contains(fixedRefreshHz) ? -1 : fixedRefreshHz },
+                            set: { picked in
+                                if picked == -1 {
+                                    usingCustomHz = true
+                                    customHzText = "\(fixedRefreshHz)"
+                                } else {
+                                    usingCustomHz = false
+                                    fixedRefreshHz = picked
+                                }
+                            }
+                        )) {
+                            ForEach(WantedScreen.presetRefreshRates, id: \.self) { Text("\($0) Hz").tag($0) }
+                            Text("Custom").tag(-1)
+                        }
+                        .labelsHidden().fixedSize()
+                        if usingCustomHz || !WantedScreen.presetRefreshRates.contains(fixedRefreshHz) {
+                            TextField("Hz", text: $customHzText)
+                                .frame(width: 64)
+                                .onSubmit { applyCustomHz() }
+                            Button("Apply", action: applyCustomHz)
+                        }
+                    }
+                }
+            }
+            Toggle(isOn: $opensFullscreen) {
+                Text("Open in fullscreen")
+            }
+            Toggle(isOn: $hideBar) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Hide the toolbar")
+                    Text("Move the pointer to the top edge of the screen window to show controls.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onChange(of: fixedResolution) { _, _ in applyFixedIfNeeded() }
+        .onChange(of: fixedRefreshHz) { _, _ in applyFixedIfNeeded() }
+        .onChange(of: sharp) { _, _ in applyFixedIfNeeded() }
+        .onChange(of: follows) { _, _ in applyFixedIfNeeded() }
+    }
+
+    /// Only a Linux or Windows machine the app starts has the clipboard's port. A Windows machine
+    /// needs the port's driver and the helper too, which `ClipboardSupport` offers to put in.
+    private var clipboardSection: some View {
+        Section("Clipboard") {
+            Toggle(isOn: Binding(
+                get: { machine.clipboardShared },
+                set: { library.setClipboard(machine, shared: $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Share copied text with this Mac")
+                    Text("While the machine's window is open, text you copy on the Mac can be pasted in the machine, and text copied there on the Mac. Off unless you turn it on. A machine installed before this needs its driver package updated first; a Windows machine can also take just the clipboard's parts, below.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            if machine.kind == "windows" { ClipboardSupport(machine: machine) }
+        }
+    }
+
+    /// Only a startable machine has the sound card.
+    private var soundSection: some View {
+        Section("Sound") {
+            Toggle(isOn: Binding(
+                get: { machine.sound },
+                set: { library.setSound(machine, on: $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Play the machine's sound on this Mac")
+                    Text(running
+                        ? "Takes effect the next time the machine starts. There is no microphone."
+                        : "The machine always has a sound card; off, it plays into nothing. There is no microphone.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
             }
         }
@@ -166,9 +279,8 @@ struct HardwareTab: View {
                 Text("QEMU's own device").tag("qemu")
             }
             .disabled(running)
-            LabeledContent("Guesthouse graphics driver") {
-                Text(driverText).foregroundStyle(.secondary)
-            }
+            if machine.kind == "linux" && machine.startable { guestGraphicsPicker }
+            DriverSection(machine: machine)
             if machine.graphics == "qemu" {
                 Text("QEMU's own device runs inside QEMU, without the guard that protects this Mac. Use it to compare, not for everyday work.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -176,12 +288,25 @@ struct HardwareTab: View {
         }
     }
 
-    /// What is known of the driver in the guest: whether the install put it in. A version and an
-    /// update check need the guest to report one, which it does not yet.
-    private var driverText: String {
-        guard let install = library.install(of: machine) else { return String(localized: "Not reported by this machine") }
-        let installed = install.steps.first { $0.name == "install_driver" }?.status == "done"
-        return installed ? String(localized: "Installed by Guesthouse") : String(localized: "Not installed")
+    /// Which way a Linux machine's programs reach the GPU. The guest is told at each start
+    /// (`guest_graphics` in machine.json); it goes to the device when this Mac has no Kosmodrom.
+    private var guestGraphicsPicker: some View {
+        LabeledContent {
+            Picker("Graphics", selection: Binding(
+                get: { machine.shownGuestGraphics },
+                set: { library.setGuestGraphics(machine, to: $0) }
+            )) {
+                Text("Kosmodrom").tag("kosm")
+                Text("PVG").tag("pvg")
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Graphics in the machine")
+                Text("Takes effect the next time the machine starts. Kosmodrom needs this Mac's Kosmodrom; without it the machine uses PVG.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
     }
 
     // MARK: Actions
@@ -190,6 +315,24 @@ struct HardwareTab: View {
         cores = machine.cores
         memoryGB = machine.memoryMB / 1024
         problems = []
+        usingCustomHz = !WantedScreen.presetRefreshRates.contains(fixedRefreshHz)
+        customHzText = "\(fixedRefreshHz)"
+    }
+
+    private func applyCustomHz() {
+        guard let parsed = Int(customHzText.trimmingCharacters(in: .whitespaces)) else { return }
+        let clamped = WantedScreen.clampedFixedRefreshHz(parsed)
+        fixedRefreshHz = clamped
+        customHzText = "\(clamped)"
+        usingCustomHz = !WantedScreen.presetRefreshRates.contains(clamped)
+    }
+
+    private func applyFixedIfNeeded() {
+        guard running, !follows, machine.graphics == "guarded",
+              let wanted = WantedScreen.fixed(resolution: fixedResolution, refreshHz: fixedRefreshHz, sharp: sharp)
+        else { return }
+        let id = machine.agentID
+        Task.detached { _ = Core.setWantedScreen(machine: id, wanted) }
     }
 
     private func save() {
